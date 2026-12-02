@@ -4,9 +4,9 @@ import streamlit as st
 import pandas as pd
 import PG
 
-st.set_page_config(page_title="科技領域個人申請履歷作業自動預檢系統", page_icon="📄", layout="centered")
+st.set_page_config(page_title="泰山高中科技領域個人申請履歷作業自動預檢系統", page_icon="📄", layout="centered")
 
-st.title("📄 科技領域個人申請履歷作業自動預檢系統")
+st.title("📄 泰山高中科技領域個人申請履歷作業自動預檢系統")
 st.markdown("請同時上傳你的 **`.docx` Word 原始檔** 與 **`.pdf` 轉檔成果**，系統將依據標準答案自動檢測版面、目錄、字型與內文規則並估算分數。")
 st.error("⚠️ **重要繳交規定：預檢成績未滿 60 分者一律不收件！若未修正達標，期末成績將以 39 分以下計算。**")
 
