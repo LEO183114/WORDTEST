@@ -1,0 +1,1129 @@
+import os
+import re
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import docx
+import pymupdf
+import pandas as pd
+
+# ================= 設定區 =================
+TEMPLATE_DOCX = "S20100-1151109.docx"  # 標準答案 Word 檔
+TEMPLATE_PDF = "S20100-1151109.pdf"    # 標準答案 PDF 檔
+SUBMISSIONS_DIR = "submissions"        # 學生作業資料夾（放 .docx 與 .pdf）
+OUTPUT_EXCEL = "成績總表_自動批改結果.xlsx"
+
+MAX_SCORE = 100
+DEDUCT_PER_ERROR = 5           # 一般格式/排版/內文文字修改錯誤每項扣 5 分
+DEDUCT_MISSING_FILE = 10       # 缺交 .docx 檔或缺交 .pdf 檔每項扣 10 分
+DEDUCT_MISSING_TOC_ITEM = 10   # 目錄缺少一項標準章節每項扣 10 分
+DEDUCT_NO_TOC_LINK = 40        # 目錄缺乏頁內跳轉超連結(非自動目錄轉檔)扣 40 分
+MIN_OUTSIDE_OBJECTS = 3        # 邊界外至少要有 3 個獨立物件或照片（已排除頁碼文字方塊及正下方單一頁碼底圖）
+
+# 禁止使用「新細明體 / 細明體」（不分大小寫），文鼎細仿體等其他字型皆算對
+FORBIDDEN_FONTS = {"新細明體", "細明體", "pmingliu", "pmingliu-extb", "mingliu", "mingliu-extb"}
+
+# 允許彈性修改括號內科系的標題前綴與規定字級
+FLEXIBLE_HEADING_PREFIX = "課程地圖"
+COURSE_MAP_REQUIRED_PT = 14.0
+
+# 常見全形標點符號（用來驗證標點與文字是否佔相同寬度）
+FULLWIDTH_PUNCTUATIONS = set("，。、；：？！「」『』（）《》〈〉—…．")
+
+NS = {
+    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "v": "urn:schemas-microsoft-com:vml",
+}
+W_NS = f"{{{NS['w']}}}"
+WP_NS = f"{{{NS['wp']}}}"
+# ==========================================
+
+
+def contains_cjk(text):
+    """判斷字串中是否包含中日韓全形文字（東亞字元）"""
+    return bool(re.search(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]", text))
+
+
+def is_page_number_token(text):
+    """判斷字串是否為頁碼（包含阿拉伯數字 1~99 或羅馬數字 i, ii, iii, iv, v, vi...）"""
+    t = text.strip()
+    if not t or len(t) > 5:
+        return False
+    if t.isdigit():
+        return True
+    if re.fullmatch(r"[ivxlcdmIVXLCDM]+", t):
+        return True
+    return False
+
+
+def has_valid_course_map_parens(text):
+    """檢查「課程地圖」標題或目錄項目是否包含成對括號（半形 () 或全形 （））且括號內有科系名稱"""
+    t = text.strip()
+    return bool(re.fullmatch(r"課程地圖\s*[\(（][^\(\)（）\s]+.*[\)）]", t))
+
+
+def normalize_body_text(text):
+    """標準化內文段落（移除空白與換行），並將「我的名字是XXX。」的姓名統一替換為佔位符"""
+    cleaned = re.sub(r"\s+", "", text)
+    cleaned = re.sub(r"(我是一個努力踏實的綜合高中學生，我的名字是)[^。，\s]{1,10}(。)", r"\1{NAME}\2", cleaned)
+    return cleaned
+
+
+def extract_toc_items_from_xml(doc_xml):
+    """
+    直接從底層 XML 萃取自動目錄項目（支援包在 <w:sdt> 內容控制項內的目錄），
+    只讀取樣式為 TOC 或帶有 PAGEREF 功能變數的目錄段落，徹底避免內文電話/地址誤判。
+    """
+    toc_items = []
+    for p_elem in doc_xml.findall(".//w:p", NS):
+        ppr = p_elem.find("w:pPr", NS)
+        style_id = ""
+        if ppr is not None:
+            pstyle = ppr.find("w:pStyle", NS)
+            if pstyle is not None:
+                style_id = pstyle.attrib.get(f"{W_NS}val", "")
+
+        p_text = "".join(t.text for t in p_elem.findall(".//w:t", NS) if t.text).strip()
+        if not p_text or p_text == "目錄":
+            continue
+
+        is_toc_style = style_id.lower().startswith("toc")
+        has_pageref = any(
+            instr.text and "PAGEREF" in instr.text.upper()
+            for instr in p_elem.findall(".//w:instrText", NS)
+        )
+
+        if is_toc_style or has_pageref:
+            trailing_digits = re.search(r"(\d+)$", p_text)
+            if not trailing_digits or len(trailing_digits.group(1)) > 2:
+                continue
+
+            m = re.match(r"^(.+?)(\d{1,2})$", p_text)
+            if m:
+                title_part = m.group(1).strip()
+                page_num = int(m.group(2))
+                if title_part and contains_cjk(title_part) and 1 <= page_num <= 20:
+                    toc_items.append((title_part, page_num))
+    return toc_items
+
+
+def extract_styles_font_size_map(z_file):
+    """從 styles.xml 讀取預設字級與各樣式字級（回傳 pt 數）"""
+    default_sz_pt = 12.0
+    style_sz_map = {}
+    if "word/styles.xml" not in z_file.namelist():
+        return style_sz_map, default_sz_pt
+
+    styles_root = ET.fromstring(z_file.read("word/styles.xml"))
+    def_sz = styles_root.find(".//w:docDefaults/w:rPrDefault/w:rPr/w:sz", NS)
+    if def_sz is not None and f"{W_NS}val" in def_sz.attrib:
+        default_sz_pt = int(def_sz.attrib[f"{W_NS}val"]) / 2.0
+
+    for st in styles_root.findall(".//w:style", NS):
+        st_id = st.attrib.get(f"{W_NS}styleId", "")
+        sz = st.find(".//w:rPr/w:sz", NS)
+        if st_id and sz is not None and f"{W_NS}val" in sz.attrib:
+            style_sz_map[st_id] = int(sz.attrib[f"{W_NS}val"]) / 2.0
+
+    return style_sz_map, default_sz_pt
+
+
+def get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt):
+    """取得段落中每個非空白字元組 (text, font_size_pt)"""
+    ppr = p_elem.find("w:pPr", NS)
+    style_id = "Normal"
+    p_style_sz = default_sz_pt
+    if ppr is not None:
+        pstyle = ppr.find("w:pStyle", NS)
+        if pstyle is not None:
+            style_id = pstyle.attrib.get(f"{W_NS}val", "Normal")
+            if style_id in style_sz_map:
+                p_style_sz = style_sz_map[style_id]
+        p_rpr_sz = ppr.find("w:rPr/w:sz", NS)
+        if p_rpr_sz is not None and f"{W_NS}val" in p_rpr_sz.attrib:
+            p_style_sz = int(p_rpr_sz.attrib[f"{W_NS}val"]) / 2.0
+
+    result = []
+    for run in p_elem.findall(".//w:r", NS):
+        r_texts = [t.text for t in run.findall(".//w:t", NS) if t.text]
+        if not r_texts:
+            continue
+        run_str = "".join(r_texts)
+        if not run_str.strip():
+            continue
+
+        run_sz = p_style_sz
+        rpr = run.find("w:rPr", NS)
+        if rpr is not None:
+            r_sz = rpr.find("w:sz", NS)
+            r_sz_cs = rpr.find("w:szCs", NS)
+            if r_sz is not None and f"{W_NS}val" in r_sz.attrib:
+                run_sz = int(r_sz.attrib[f"{W_NS}val"]) / 2.0
+            elif r_sz_cs is not None and f"{W_NS}val" in r_sz_cs.attrib:
+                run_sz = int(r_sz_cs.attrib[f"{W_NS}val"]) / 2.0
+        result.append((run_str, run_sz))
+    return result
+
+
+def check_course_map_suffix_font_size(runs_with_sz, required_pt=14.0):
+    """
+    檢查「課程地圖」之後的括號及科系文字（排除末尾頁碼數字）字體大小是否皆為 14pt。
+    回傳 (是否全部符合 14pt, 實際偵測到的非 14pt 字級集合)
+    """
+    char_sz_list = []
+    for txt, sz in runs_with_sz:
+        for ch in txt:
+            char_sz_list.append((ch, sz))
+
+    full_str = "".join(ch for ch, _ in char_sz_list)
+    m_prefix = re.match(r"^\s*課程地圖\s*", full_str)
+    start_idx = m_prefix.end() if m_prefix else 0
+
+    m_suffix = re.search(r"\s*\d{1,2}\s*$", full_str)
+    end_idx = m_suffix.start() if m_suffix else len(char_sz_list)
+
+    wrong_sizes = set()
+    for ch, sz in char_sz_list[start_idx:end_idx]:
+        if ch.strip():
+            if abs(sz - required_pt) > 0.4:
+                wrong_sizes.add(f"{sz:g}pt")
+
+    return (len(wrong_sizes) == 0), sorted(wrong_sizes)
+
+
+def count_docx_outside_anchors(z_file, margins):
+    """
+    直接從 .docx 的 document.xml 與頁首/頁尾 XML 統計放置在邊界外的獨立浮動物件 (<wp:anchor>)，
+    支援細長線條/箭頭（最長邊大於 10pt 即計入），並排除純頁碼文字方塊及頁碼底圖。
+    """
+    emu_per_pt = 12700.0
+    m_left = margins["left"]
+    m_right = margins["page_w"] - margins["right"]
+    m_top = margins["top"]
+    m_bottom = margins["page_h"] - margins["bottom"]
+    content_w = m_right - m_left
+    content_h = m_bottom - m_top
+    tol = 3.0
+
+    xml_targets = [name for name in z_file.namelist() if name == "word/document.xml" or name.startswith("word/header") or name.startswith("word/footer")]
+    total_outside = 0
+
+    for xml_name in xml_targets:
+        root = ET.fromstring(z_file.read(xml_name))
+        is_hf = xml_name != "word/document.xml"
+        anchors = root.findall(".//wp:anchor", NS)
+
+        anchor_boxes = []
+        for anc in anchors:
+            pos_h = anc.find("wp:positionH", NS)
+            pos_v = anc.find("wp:positionV", NS)
+            extent = anc.find("wp:extent", NS)
+            if extent is None:
+                continue
+            w_pt = int(extent.attrib.get("cx", "0")) / emu_per_pt
+            h_pt = int(extent.attrib.get("cy", "0")) / emu_per_pt
+            # 細長箭頭或線條可能一邊很細(0~3pt)，只要最長邊 > 10pt 即算有效物件
+            if max(w_pt, h_pt) < 10:
+                continue
+            if w_pt > content_w * 0.80 and h_pt > content_h * 0.65:
+                continue
+
+            x_pt = None
+            y_pt = None
+            if pos_h is not None:
+                rel_h = pos_h.attrib.get("relativeFrom", "")
+                off_h = pos_h.find("wp:posOffset", NS)
+                if off_h is not None and off_h.text:
+                    val = int(off_h.text) / emu_per_pt
+                    if rel_h == "page":
+                        x_pt = val
+                    elif rel_h in ("margin", "column"):
+                        x_pt = m_left + val
+            if pos_v is not None:
+                rel_v = pos_v.attrib.get("relativeFrom", "")
+                off_v = pos_v.find("wp:posOffset", NS)
+                if off_v is not None and off_v.text:
+                    val = int(off_v.text) / emu_per_pt
+                    if rel_v == "page":
+                        y_pt = val
+                    elif rel_v in ("margin", "paragraph", "line"):
+                        y_pt = m_top + val
+
+            texts = "".join(t.text for t in anc.findall(".//w:t", NS) if t.text).strip()
+            has_pic = anc.find(".//a:blip", NS) is not None
+            is_pure_page_num_box = (not has_pic) and (is_page_number_token(texts) or anc.find(".//w:fldSimple", NS) is not None or any(
+                ins.text and "PAGE" in ins.text.upper() for ins in anc.findall(".//w:instrText", NS)
+            ))
+
+            if is_pure_page_num_box:
+                continue
+
+            is_outside = is_hf
+            if x_pt is not None and (x_pt < m_left - tol or x_pt + w_pt > m_right + tol):
+                is_outside = True
+            if y_pt is not None and (y_pt < m_top - tol or y_pt + h_pt > m_bottom + tol):
+                is_outside = True
+
+            if is_outside:
+                anchor_boxes.append((x_pt or 0.0, y_pt or 0.0, w_pt, h_pt, has_pic))
+
+        if is_hf and anchor_boxes:
+            pic_indices = [i for i, b in enumerate(anchor_boxes) if b[4]]
+            if pic_indices:
+                total_outside += max(0, len(anchor_boxes) - 1)
+            else:
+                total_outside += len(anchor_boxes)
+        else:
+            total_outside += len(anchor_boxes)
+
+    return total_outside
+
+
+def parse_xml_indent(p_elem, style_ind_map, default_ind):
+    """從底層 XML 解析段落的完整縮排（支援「字元 Chars」與「點數/公分」）"""
+    ppr = p_elem.find("w:pPr", NS)
+    style_id = "Normal"
+    if ppr is not None:
+        pstyle = ppr.find("w:pStyle", NS)
+        if pstyle is not None:
+            style_id = pstyle.attrib.get(f"{W_NS}val", "Normal")
+
+    ind_state = dict(default_ind)
+    if style_id in style_ind_map:
+        for k, v in style_ind_map[style_id].items():
+            if v is not None:
+                ind_state[k] = v
+
+    if ppr is not None:
+        ind = ppr.find("w:ind", NS)
+        if ind is not None:
+            if f"{W_NS}firstLineChars" in ind.attrib:
+                ind_state["first_chars"] = int(ind.attrib[f"{W_NS}firstLineChars"])
+                ind_state["first_pt"] = 0.0
+            elif f"{W_NS}hangingChars" in ind.attrib:
+                ind_state["first_chars"] = -int(ind.attrib[f"{W_NS}hangingChars"])
+                ind_state["first_pt"] = 0.0
+            elif f"{W_NS}firstLine" in ind.attrib:
+                ind_state["first_pt"] = round(int(ind.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
+                ind_state["first_chars"] = 0
+            elif f"{W_NS}hanging" in ind.attrib:
+                ind_state["first_pt"] = -round(int(ind.attrib[f"{W_NS}hanging"]) / 20.0, 1)
+                ind_state["first_chars"] = 0
+
+            if f"{W_NS}leftChars" in ind.attrib:
+                ind_state["left_chars"] = int(ind.attrib[f"{W_NS}leftChars"])
+                ind_state["left_pt"] = 0.0
+            elif f"{W_NS}left" in ind.attrib:
+                ind_state["left_pt"] = round(int(ind.attrib[f"{W_NS}left"]) / 20.0, 1)
+                ind_state["left_chars"] = 0
+
+            if f"{W_NS}rightChars" in ind.attrib:
+                ind_state["right_chars"] = int(ind.attrib[f"{W_NS}rightChars"])
+                ind_state["right_pt"] = 0.0
+            elif f"{W_NS}right" in ind.attrib:
+                ind_state["right_pt"] = round(int(ind.attrib[f"{W_NS}right"]) / 20.0, 1)
+                ind_state["right_chars"] = 0
+
+    return ind_state
+
+
+def extract_styles_indent_map(z_file):
+    """從 styles.xml 讀取各樣式與預設段落的縮排設定"""
+    default_ind = {
+        "first_chars": 0, "left_chars": 0, "right_chars": 0,
+        "first_pt": 0.0, "left_pt": 0.0, "right_pt": 0.0
+    }
+    style_ind_map = {}
+    if "word/styles.xml" not in z_file.namelist():
+        return style_ind_map, default_ind
+
+    styles_root = ET.fromstring(z_file.read("word/styles.xml"))
+    doc_defaults = styles_root.find(".//w:docDefaults/w:pPrDefault/w:pPr/w:ind", NS)
+    if doc_defaults is not None:
+        if f"{W_NS}firstLineChars" in doc_defaults.attrib:
+            default_ind["first_chars"] = int(doc_defaults.attrib[f"{W_NS}firstLineChars"])
+        if f"{W_NS}firstLine" in doc_defaults.attrib:
+            default_ind["first_pt"] = round(int(doc_defaults.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
+
+    for st in styles_root.findall(".//w:style", NS):
+        st_id = st.attrib.get(f"{W_NS}styleId", "")
+        ind = st.find(".//w:pPr/w:ind", NS)
+        if st_id and ind is not None:
+            st_dict = {}
+            if f"{W_NS}firstLineChars" in ind.attrib:
+                st_dict["first_chars"] = int(ind.attrib[f"{W_NS}firstLineChars"])
+            elif f"{W_NS}hangingChars" in ind.attrib:
+                st_dict["first_chars"] = -int(ind.attrib[f"{W_NS}hangingChars"])
+            if f"{W_NS}firstLine" in ind.attrib:
+                st_dict["first_pt"] = round(int(ind.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
+            elif f"{W_NS}hanging" in ind.attrib:
+                st_dict["first_pt"] = -round(int(ind.attrib[f"{W_NS}hanging"]) / 20.0, 1)
+            if f"{W_NS}leftChars" in ind.attrib:
+                st_dict["left_chars"] = int(ind.attrib[f"{W_NS}leftChars"])
+            if f"{W_NS}left" in ind.attrib:
+                st_dict["left_pt"] = round(int(ind.attrib[f"{W_NS}left"]) / 20.0, 1)
+            if f"{W_NS}rightChars" in ind.attrib:
+                st_dict["right_chars"] = int(ind.attrib[f"{W_NS}rightChars"])
+            if f"{W_NS}right" in ind.attrib:
+                st_dict["right_pt"] = round(int(ind.attrib[f"{W_NS}right"]) / 20.0, 1)
+            style_ind_map[st_id] = st_dict
+
+    return style_ind_map, default_ind
+
+
+def format_indent_desc(ind, ignore_first=False):
+    """將縮排數值轉為人類可讀描述"""
+    parts = []
+    if not ignore_first:
+        if ind["first_chars"] != 0:
+            parts.append(f"首行{ind['first_chars']/100:.2g}字元")
+        elif abs(ind["first_pt"]) > 0.5:
+            parts.append(f"首行{ind['first_pt']}pt")
+    if ind["left_chars"] != 0:
+        parts.append(f"左縮排{ind['left_chars']/100:.2g}字元")
+    elif abs(ind["left_pt"]) > 0.5:
+        parts.append(f"左縮排{ind['left_pt']}pt")
+    if ind["right_chars"] != 0:
+        parts.append(f"右縮排{ind['right_chars']/100:.2g}字元")
+    elif abs(ind["right_pt"]) > 0.5:
+        parts.append(f"右縮排{ind['right_pt']}pt")
+    return "、".join(parts) if parts else "無縮排(0)"
+
+
+def is_same_indent(ind1, ind2, ignore_first=False, allow_left_align=False):
+    """比對兩組縮排設定是否一致"""
+    first_ok = True if ignore_first else (
+        abs(ind1["first_chars"] - ind2["first_chars"]) <= 2 and
+        abs(ind1["first_pt"] - ind2["first_pt"]) <= 1.0
+    )
+    left_ok = True if allow_left_align else (
+        abs(ind1["left_chars"] - ind2["left_chars"]) <= 2 and
+        abs(ind1["left_pt"] - ind2["left_pt"]) <= 1.0
+    )
+    return (
+        first_ok and
+        left_ok and
+        abs(ind1["right_chars"] - ind2["right_chars"]) <= 2 and
+        abs(ind1["right_pt"] - ind2["right_pt"]) <= 1.0
+    )
+
+
+def is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+    """判斷 XML 段落是否為目錄或章節標題"""
+    if p_text == "目錄":
+        return True
+    ppr = p_elem.find("w:pPr", NS)
+    style_id = ""
+    if ppr is not None:
+        pstyle = ppr.find("w:pStyle", NS)
+        if pstyle is not None:
+            style_id = pstyle.attrib.get(f"{W_NS}val", "")
+    has_pageref = any(
+        instr.text and "PAGEREF" in instr.text.upper()
+        for instr in p_elem.findall(".//w:instrText", NS)
+    )
+    if style_id.lower().startswith("toc") or has_pageref:
+        return True
+    if (p_text in heading_titles) or p_text.startswith(FLEXIBLE_HEADING_PREFIX) or style_id.lower().startswith("heading"):
+        return True
+    return False
+
+
+def extract_fixed_body_paragraphs(body_elem, heading_titles):
+    """
+    萃取 Word 第 3～7 頁（從「個人自傳」標題之後、直到「課程地圖」標題之前）的所有內文段落，
+    回傳 [(原始段落文字, 標準化後文字), ...]
+    """
+    fixed_paras = []
+    in_fixed_zone = False
+    for p_elem in body_elem.findall(".//w:p", NS):
+        p_text = "".join(t.text for t in p_elem.findall(".//w:t", NS) if t.text).strip()
+        if not p_text:
+            continue
+
+        if p_text == "個人自傳":
+            in_fixed_zone = True
+            continue
+        if p_text.startswith(FLEXIBLE_HEADING_PREFIX):
+            break
+
+        if in_fixed_zone:
+            if is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+                continue
+            fixed_paras.append((p_text, normalize_body_text(p_text)))
+    return fixed_paras
+
+
+def get_template_margins_and_rules(template_docx):
+    """從標準答案萃取版面邊界、標題清單、目錄項目、段落縮排對照表與第3-7頁固定內文段落"""
+    doc = docx.Document(template_docx)
+    sec = doc.sections[0]
+    margins = {
+        "top": round(sec.top_margin.pt, 1),
+        "bottom": round(sec.bottom_margin.pt, 1),
+        "left": round(sec.left_margin.pt, 1),
+        "right": round(sec.right_margin.pt, 1),
+        "header_dist": round(sec.header_distance.pt, 1) if sec.header_distance else 36.0,
+        "footer_dist": round(sec.footer_distance.pt, 1) if sec.footer_distance else 36.0,
+        "page_w": round(sec.page_width.pt, 1),
+        "page_h": round(sec.page_height.pt, 1),
+    }
+
+    headings = []
+    for p in doc.paragraphs:
+        text = p.text.strip()
+        if not text:
+            continue
+        style_name = p.style.name if p.style else ""
+        if style_name.startswith("Heading") or "標題" in style_name:
+            headings.append({
+                "text": text,
+                "style": style_name,
+                "alignment": p.paragraph_format.alignment,
+            })
+
+    heading_titles = {h["text"] for h in headings if not h["text"].startswith(FLEXIBLE_HEADING_PREFIX)}
+
+    template_para_indents = {}
+    long_para_default_ind = {
+        "first_chars": 200, "left_chars": 0, "right_chars": 0,
+        "first_pt": 0.0, "left_pt": 0.0, "right_pt": 0.0
+    }
+    short_para_default_ind = {
+        "first_chars": 0, "left_chars": 0, "right_chars": 0,
+        "first_pt": 0.0, "left_pt": 0.0, "right_pt": 0.0
+    }
+
+    with zipfile.ZipFile(template_docx, "r") as z:
+        style_ind_map, default_ind = extract_styles_indent_map(z)
+        doc_xml = ET.fromstring(z.read("word/document.xml"))
+        template_toc_items = extract_toc_items_from_xml(doc_xml)
+
+        body_elem = doc_xml.find("w:body", NS)
+        template_fixed_paras = extract_fixed_body_paragraphs(body_elem, heading_titles)
+
+        for p_elem in body_elem.findall(".//w:p", NS):
+            p_text = "".join(t.text for t in p_elem.findall(".//w:t", NS) if t.text).strip()
+            if not p_text or is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+                continue
+            ind_info = parse_xml_indent(p_elem, style_ind_map, default_ind)
+            template_para_indents[p_text[:8]] = ind_info
+            if p_text.startswith("我是一個努力踏實"):
+                long_para_default_ind = ind_info
+
+    return margins, headings, template_toc_items, template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
+
+
+def check_docx_structure(
+    docx_path, template_headings, template_toc_items, margins,
+    template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
+):
+    """檢查 .docx 結構、目錄、字型、縮排、第3-7頁內文文字以及課程地圖括號與14pt字級"""
+    errors = []
+    has_toc_field = False
+    docx_has_pmingliu = False
+    docx_outside_objects = 0
+
+    heading_titles = {h["text"] for h in template_headings if not h["text"].startswith(FLEXIBLE_HEADING_PREFIX)}
+
+    with zipfile.ZipFile(docx_path, "r") as z:
+        style_ind_map, default_ind = extract_styles_indent_map(z)
+        style_sz_map, default_sz_pt = extract_styles_font_size_map(z)
+        doc_xml = ET.fromstring(z.read("word/document.xml"))
+        toc_entries = extract_toc_items_from_xml(doc_xml)
+        docx_outside_objects = count_docx_outside_anchors(z, margins)
+
+        default_east_asia = "新細明體"
+        if "word/styles.xml" in z.namelist():
+            s_root = ET.fromstring(z.read("word/styles.xml"))
+            def_rfonts = s_root.find(".//w:docDefaults/w:rPrDefault/w:rPr/w:rFonts", NS)
+            if def_rfonts is not None:
+                ea = def_rfonts.attrib.get(f"{W_NS}eastAsia", "").strip()
+                if ea:
+                    default_east_asia = ea
+
+        for instr in doc_xml.findall(".//w:instrText", NS):
+            if instr.text and "TOC" in instr.text.upper():
+                has_toc_field = True
+        for fld in doc_xml.findall(".//w:fldSimple", NS):
+            if "TOC" in fld.attrib.get(f"{W_NS}instr", "").upper():
+                has_toc_field = True
+
+        checked_toc_course_map_sz = False
+        checked_heading_course_map_sz = False
+
+        for p_elem in doc_xml.findall(".//w:p", NS):
+            p_texts = []
+            p_forbidden_fonts = set()
+
+            for run in p_elem.findall(".//w:r", NS):
+                r_texts = [t.text for t in run.findall(".//w:t", NS) if t.text and t.text.strip()]
+                if not r_texts:
+                    continue
+                run_str = "".join(r_texts)
+                p_texts.append(run_str)
+
+                rpr = run.find("w:rPr", NS)
+                east_asia_font = ""
+                ascii_font = ""
+                if rpr is not None:
+                    rfonts = rpr.find("w:rFonts", NS)
+                    if rfonts is not None:
+                        east_asia_font = rfonts.attrib.get(f"{W_NS}eastAsia", "").strip()
+                        ascii_font = rfonts.attrib.get(f"{W_NS}ascii", "").strip()
+
+                if contains_cjk(run_str):
+                    eff_font = east_asia_font if east_asia_font else default_east_asia
+                    if eff_font.lower() in FORBIDDEN_FONTS:
+                        p_forbidden_fonts.add(eff_font)
+                else:
+                    if ascii_font.lower() in FORBIDDEN_FONTS:
+                        p_forbidden_fonts.add(ascii_font)
+
+            full_p_text = "".join(p_texts).strip()
+            if p_texts and p_forbidden_fonts:
+                docx_has_pmingliu = True
+                sample = full_p_text[:12]
+                errors.append((f"段落含細明體/新細明體(「{sample}...」使用{','.join(sorted(p_forbidden_fonts))})", DEDUCT_PER_ERROR))
+
+            if full_p_text.startswith(FLEXIBLE_HEADING_PREFIX) and len(full_p_text) > len(FLEXIBLE_HEADING_PREFIX):
+                ppr = p_elem.find("w:pPr", NS)
+                style_id = ""
+                if ppr is not None:
+                    pstyle = ppr.find("w:pStyle", NS)
+                    if pstyle is not None:
+                        style_id = pstyle.attrib.get(f"{W_NS}val", "")
+                is_toc_line = style_id.lower().startswith("toc") or any(
+                    ins.text and "PAGEREF" in ins.text.upper() for ins in p_elem.findall(".//w:instrText", NS)
+                )
+                runs_sz = get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt)
+                sz_ok, wrong_szs = check_course_map_suffix_font_size(runs_sz, COURSE_MAP_REQUIRED_PT)
+                if is_toc_line and not checked_toc_course_map_sz:
+                    checked_toc_course_map_sz = True
+                    if not sz_ok:
+                        errors.append((f"目錄「課程地圖」括號及科系字體大小應為14pt(目前為{','.join(wrong_szs)})", DEDUCT_PER_ERROR))
+                elif not is_toc_line and not checked_heading_course_map_sz:
+                    checked_heading_course_map_sz = True
+                    if not sz_ok:
+                        errors.append((f"標題「課程地圖」括號及科系字體大小應為14pt(目前為{','.join(wrong_szs)})", DEDUCT_PER_ERROR))
+
+        body_elem = doc_xml.find("w:body", NS)
+        in_profile_section = False
+
+        for p_elem in body_elem.findall(".//w:p", NS):
+            p_text = "".join(t.text for t in p_elem.findall(".//w:t", NS) if t.text).strip()
+            if not p_text:
+                continue
+
+            if p_text == "個人基本資料":
+                in_profile_section = True
+            elif p_text == "個人自傳":
+                in_profile_section = False
+
+            if is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+                continue
+
+            student_ind = parse_xml_indent(p_elem, style_ind_map, default_ind)
+            key = p_text[:8]
+
+            if key in template_para_indents:
+                expected_ind = template_para_indents[key]
+            else:
+                expected_ind = long_para_default_ind if (len(p_text) >= 25 and not in_profile_section) else short_para_default_ind
+
+            has_tab = p_elem.find(".//w:tab", NS) is not None
+
+            if not is_same_indent(student_ind, expected_ind, ignore_first=has_tab, allow_left_align=in_profile_section):
+                errors.append((
+                    f"段落縮排設定與標準答案不符(「{p_text[:10]}...」設為{format_indent_desc(student_ind, has_tab)}，標準答案為{format_indent_desc(expected_ind, has_tab)})",
+                    DEDUCT_PER_ERROR
+                ))
+
+        # --- 逐段比對 Word 第 3～7 頁內文文字是否遭修改（僅允許「曾怡璇」改名） ---
+        student_fixed_paras = extract_fixed_body_paragraphs(body_elem, heading_titles)
+        student_norm_set = {norm_txt for _, norm_txt in student_fixed_paras}
+
+        for idx, (orig_txt, expected_norm) in enumerate(template_fixed_paras, start=1):
+            if expected_norm not in student_norm_set:
+                preview = orig_txt[:14]
+                errors.append((f"內文第{idx}段文字被修改或遺漏(「{preview}...」)", DEDUCT_PER_ERROR))
+
+    if not has_toc_field:
+        errors.append(("未使用Word自動目錄功能(疑似手動輸入目錄)", DEDUCT_PER_ERROR))
+
+    doc = docx.Document(docx_path)
+
+    for s_idx, sec in enumerate(doc.sections, start=1):
+        s_top = round(sec.top_margin.pt, 1)
+        s_bottom = round(sec.bottom_margin.pt, 1)
+        s_left = round(sec.left_margin.pt, 1)
+        s_right = round(sec.right_margin.pt, 1)
+        if (
+            abs(s_top - margins["top"]) > 2.0 or
+            abs(s_bottom - margins["bottom"]) > 2.0 or
+            abs(s_left - margins["left"]) > 2.0 or
+            abs(s_right - margins["right"]) > 2.0
+        ):
+            errors.append((f"第{s_idx}節版面邊界設定與標準答案不符", DEDUCT_PER_ERROR))
+
+    student_headings = []
+    for p in doc.paragraphs:
+        text = p.text.strip()
+        if not text:
+            continue
+        style_name = p.style.name if p.style else ""
+        if style_name.startswith("Heading") or "標題" in style_name:
+            student_headings.append({"text": text, "paragraph": p})
+
+    used_indices = set()
+    for h_rule in template_headings:
+        target_title = h_rule["text"]
+        matched = None
+        if target_title.startswith(FLEXIBLE_HEADING_PREFIX):
+            for idx, sh in enumerate(student_headings):
+                if idx not in used_indices and sh["text"].startswith(FLEXIBLE_HEADING_PREFIX) and len(sh["text"]) > len(FLEXIBLE_HEADING_PREFIX):
+                    matched = sh
+                    used_indices.add(idx)
+                    break
+        else:
+            for idx, sh in enumerate(student_headings):
+                if idx not in used_indices and sh["text"] == target_title:
+                    matched = sh
+                    used_indices.add(idx)
+                    break
+
+        if matched is None:
+            display_name = "課程地圖(自訂科系)" if target_title.startswith(FLEXIBLE_HEADING_PREFIX) else target_title
+            errors.append((f"標題「{display_name}」未正確套用標題樣式", DEDUCT_PER_ERROR))
+        elif target_title.startswith(FLEXIBLE_HEADING_PREFIX):
+            if not has_valid_course_map_parens(matched["text"]):
+                errors.append((f"標題「{matched['text']}」未依標準答案格式加上括號(應為「課程地圖(科系)」)", DEDUCT_PER_ERROR))
+
+    if not toc_entries:
+        errors.append(("目錄未偵測到任何章節項目", DEDUCT_PER_ERROR))
+    else:
+        used_toc_idx = set()
+        for exp_title, exp_page in template_toc_items:
+            found_idx = None
+            wrong_page_val = None
+            matched_st_title = ""
+
+            for idx, (st_title, st_page) in enumerate(toc_entries):
+                if idx in used_toc_idx:
+                    continue
+                is_title_match = (
+                    (st_title.startswith(FLEXIBLE_HEADING_PREFIX) and len(st_title) > len(FLEXIBLE_HEADING_PREFIX))
+                    if exp_title.startswith(FLEXIBLE_HEADING_PREFIX)
+                    else (st_title == exp_title)
+                )
+                if is_title_match:
+                    matched_st_title = st_title
+                    if st_page == exp_page:
+                        found_idx = idx
+                        break
+                    else:
+                        found_idx = idx
+                        wrong_page_val = st_page
+                        break
+
+            display_toc_name = "課程地圖(自訂科系)" if exp_title.startswith(FLEXIBLE_HEADING_PREFIX) else exp_title
+            if found_idx is None:
+                errors.append((f"目錄缺少「{display_toc_name}」(第{exp_page}頁)項目(-{DEDUCT_MISSING_TOC_ITEM}分)", DEDUCT_MISSING_TOC_ITEM))
+            else:
+                used_toc_idx.add(found_idx)
+                if exp_title.startswith(FLEXIBLE_HEADING_PREFIX) and not has_valid_course_map_parens(matched_st_title):
+                    errors.append((f"目錄「{matched_st_title}」未依標準答案格式加上括號(應為「課程地圖(科系)」)", DEDUCT_PER_ERROR))
+                if wrong_page_val is not None:
+                    errors.append((f"目錄「{display_toc_name}」頁碼錯誤(顯示第{wrong_page_val}頁，應為第{exp_page}頁)", DEDUCT_PER_ERROR))
+
+        for idx, (st_title, st_page) in enumerate(toc_entries):
+            if idx not in used_toc_idx:
+                errors.append((f"目錄多出非標準項目「{st_title}」(第{st_page}頁)", DEDUCT_PER_ERROR))
+
+    return errors, docx_has_pmingliu, docx_outside_objects
+
+
+def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, template_headings, docx_outside_objects=0):
+    """
+    透過實際輸出的 PDF 驗證，回傳 ([(錯誤說明, 扣分), ...], 邊界外物件數量)
+    """
+    errors = []
+    doc = pymupdf.open(pdf_path)
+
+    if len(doc) < 2:
+        errors.append(("PDF總頁數不足2頁，目錄無法從第2頁開始", DEDUCT_PER_ERROR))
+        doc.close()
+        return errors, docx_outside_objects
+
+    heading_titles = {h["text"] for h in template_headings if not h["text"].startswith(FLEXIBLE_HEADING_PREFIX)}
+
+    # --- 1. 檢查第 1 頁是否保持全空白（不可有文字或邊界外物件）與目錄頁位置/超連結 ---
+    page1_text = doc[0].get_text("text").strip()
+    page2_text = doc[1].get_text("text")
+
+    if "目錄" in page1_text and "個人基本資料" in page1_text:
+        errors.append(("目錄誤放在第1頁(規定從第2頁開始)", DEDUCT_PER_ERROR))
+    else:
+        p1_has_outside_obj = False
+        m_left_chk = margins["left"]
+        m_right_chk = margins["page_w"] - margins["right"]
+        m_top_chk = margins["top"]
+        m_bottom_chk = margins["page_h"] - margins["bottom"]
+        for b in doc[0].get_text("dict").get("blocks", []):
+            if b.get("type") == 1:
+                r = pymupdf.Rect(b["bbox"])
+                if r.x0 < m_left_chk - 3 or r.x1 > m_right_chk + 3 or r.y0 < m_top_chk - 3 or r.y1 > m_bottom_chk + 3:
+                    p1_has_outside_obj = True
+                    break
+        if not p1_has_outside_obj:
+            for d in doc[0].get_drawings():
+                r = d["rect"]
+                if max(r.width, r.height) > 10 and (r.x0 < m_left_chk - 3 or r.x1 > m_right_chk + 3 or r.y0 < m_top_chk - 3 or r.y1 > m_bottom_chk + 3):
+                    p1_has_outside_obj = True
+                    break
+        if page1_text or p1_has_outside_obj:
+            errors.append(("PDF第1頁未保持空白(含文字或邊界外物件)", DEDUCT_PER_ERROR))
+
+    if "目錄" not in page2_text:
+        errors.append(("第2頁未偵測到「目錄」標題(目錄未從第2頁開始)", DEDUCT_PER_ERROR))
+    if len(doc[1].get_links()) == 0:
+        errors.append((f"PDF第2頁目錄缺乏頁內跳轉超連結(非自動目錄轉檔)(-{DEDUCT_NO_TOC_LINK}分)", DEDUCT_NO_TOC_LINK))
+
+    # --- 2. 統一的邊界座標定義 ---
+    pdf_outside_objects_count = 0
+    m_left = margins["left"]
+    m_right = margins["page_w"] - margins["right"]
+    m_top = margins["top"]
+    m_bottom = margins["page_h"] - margins["bottom"]
+    content_w = m_right - m_left
+    content_h = m_bottom - m_top
+    tol = 3.0
+    cm_tol = 15.0  # 課程地圖主圖邊界容許誤差 (15pt)
+
+    all_extracted_lines = []
+
+    for page_idx, page in enumerate(doc):
+        if not docx_has_pmingliu:
+            page_pmingliu = set()
+            for font_info in page.get_fonts():
+                clean_name = font_info[3].split("+")[-1].strip().lower()
+                if clean_name in FORBIDDEN_FONTS:
+                    page_pmingliu.add(font_info[3])
+            if page_pmingliu:
+                errors.append((f"PDF第{page_idx+1}頁內嵌字型包含細明體/新細明體({','.join(sorted(page_pmingliu))})", DEDUCT_PER_ERROR))
+
+        page_dict = page.get_text("dict")
+        image_rects = []
+        span_items = []
+        vector_rects = []
+        line_items = []
+
+        for b in page_dict.get("blocks", []):
+            bbox = pymupdf.Rect(b["bbox"])
+            if b.get("type") == 1:
+                image_rects.append(bbox)
+            elif b.get("type") == 0:
+                for line in b.get("lines", []):
+                    l_rect = pymupdf.Rect(line["bbox"])
+                    l_text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+                    if not l_text:
+                        continue
+                    all_extracted_lines.append((page_idx, l_text, line))
+                    line_items.append((l_rect, l_text))
+                    for s in line.get("spans", []):
+                        s_txt = s.get("text", "").strip()
+                        if s_txt:
+                            span_items.append((pymupdf.Rect(s["bbox"]), s_txt))
+
+        for d in page.get_drawings():
+            r = d["rect"]
+            # 細長箭頭或線條可能一邊很細，只要最長邊 > 10pt 且兩邊 > 0.5pt 即納入向量圖形
+            if max(r.width, r.height) > 10 and min(r.width, r.height) > 0.5:
+                vector_rects.append(r)
+
+        # --- 第一步：精準鎖定該頁「頁碼文字方塊」及「正下方單一頁碼底圖」 ---
+        badge_text_rects = []
+        badge_base_img_indices = set()
+
+        if page_idx >= 2:
+            expected_page_num = str(page_idx - 1)
+            has_valid_page_badge = False
+
+            for s_bbox, s_txt in span_items:
+                if expected_page_num in s_txt and len(s_txt) <= 3:
+                    overlaps_img = any(s_bbox.intersects(img_r) for img_r in image_rects)
+                    is_outside = (
+                        (s_bbox.x0 < m_left - tol) or (s_bbox.x1 > m_right + tol) or
+                        (s_bbox.y0 < m_top - tol) or (s_bbox.y1 > m_bottom + tol)
+                    )
+                    if overlaps_img or is_outside:
+                        has_valid_page_badge = True
+                        badge_text_rects.append(s_bbox)
+
+            for b_rect in badge_text_rects:
+                center_pt = pymupdf.Point((b_rect.x0 + b_rect.x1) / 2, (b_rect.y0 + b_rect.y1) / 2)
+                best_idx = None
+                best_area = float("inf")
+                for idx, img_r in enumerate(image_rects):
+                    img_cx = (img_r.x0 + img_r.x1) / 2
+                    if (m_left <= img_cx <= m_right) and (img_r.width * img_r.height > content_w * content_h * 0.45):
+                        continue
+                    if img_r.contains(center_pt) or img_r.intersects(b_rect):
+                        area = img_r.width * img_r.height
+                        if area < best_area:
+                            best_area = area
+                            best_idx = idx
+                if best_idx is not None:
+                    badge_base_img_indices.add(best_idx)
+
+            if not has_valid_page_badge:
+                for idx, img_r in enumerate(image_rects):
+                    img_cx = (img_r.x0 + img_r.x1) / 2
+                    if (m_left <= img_cx <= m_right) and (img_r.width * img_r.height > content_w * content_h * 0.45):
+                        continue
+                    img_is_outside = (
+                        (img_r.x0 < m_left - tol) or (img_r.x1 > m_right + tol) or
+                        (img_r.y0 < m_top - tol) or (img_r.y1 > m_bottom + tol)
+                    )
+                    if img_is_outside:
+                        has_overlay_text = any(s_bbox.intersects(img_r) for s_bbox, _ in span_items)
+                        has_overlay_vector = any(
+                            v_r.intersects(img_r) and v_r.width < img_r.width * 0.9
+                            for v_r in vector_rects
+                        )
+                        if has_overlay_text or has_overlay_vector:
+                            has_valid_page_badge = True
+                            badge_base_img_indices.add(idx)
+                            break
+
+            if not has_valid_page_badge:
+                errors.append((f"內文第{expected_page_num}頁(PDF第{page_idx+1}頁)缺少「底圖+頁碼文字方塊」或頁碼錯誤", DEDUCT_PER_ERROR))
+
+        # --- 第二步：統計「邊界外物件或照片」與識別「課程地圖主圖」 ---
+        course_map_images = []
+        has_course_map_heading_on_page = any(
+            l_text.startswith(FLEXIBLE_HEADING_PREFIX) for _, l_text in line_items
+        )
+
+        for idx, img_r in enumerate(image_rects):
+            if idx in badge_base_img_indices:
+                continue  # 頁碼底圖已排除
+
+            img_cx = (img_r.x0 + img_r.x1) / 2
+            is_centered_in_body = (m_left <= img_cx <= m_right)
+            img_area = img_r.width * img_r.height
+
+            is_course_map_img = (page_idx >= 2) and is_centered_in_body and (
+                (has_course_map_heading_on_page and img_area > content_w * content_h * 0.30)
+                or (img_area > content_w * content_h * 0.55)
+            )
+            if is_course_map_img:
+                course_map_images.append(img_r)
+            else:
+                is_outside = (
+                    (img_r.x0 < m_left - tol) or (img_r.x1 > m_right + tol) or
+                    (img_r.y0 < m_top - tol) or (img_r.y1 > m_bottom + tol)
+                )
+                if is_outside:
+                    pdf_outside_objects_count += 1
+
+        for r in vector_rects:
+            if max(r.width, r.height) <= content_w * 0.65:
+                is_outside = (
+                    (r.x0 < m_left - tol) or (r.x1 > m_right + tol) or
+                    (r.y0 < m_top - tol) or (r.y1 > m_bottom + tol)
+                )
+                if not is_outside:
+                    continue
+                is_same_as_badge = any(
+                    r.intersects(image_rects[b_idx]) and abs(r.width - image_rects[b_idx].width) < 10 and abs(r.height - image_rects[b_idx].height) < 10
+                    for b_idx in badge_base_img_indices
+                )
+                if not is_same_as_badge:
+                    pdf_outside_objects_count += 1
+
+        # --- 第三步（僅針對內文頁 PDF 第 3 頁起）：檢查「內文大圖或標題突出邊界」與「內文與頁首/頁尾干涉」 ---
+        if page_idx >= 2:
+            header_footer_rects = []
+            body_text_rects = []
+            heading_rects = []
+
+            for l_rect, l_text in line_items:
+                if is_page_number_token(l_text):
+                    if l_rect.y0 < margins["page_h"] * 0.2 or l_rect.y1 > margins["page_h"] * 0.8:
+                        header_footer_rects.append((l_rect, l_text))
+                    continue
+
+                if any(l_rect.intersects(b_rect) for b_rect in badge_text_rects):
+                    continue
+
+                is_heading = (l_text in heading_titles) or l_text.startswith(FLEXIBLE_HEADING_PREFIX)
+                if is_heading:
+                    heading_rects.append((l_rect, l_text))
+                    body_text_rects.append((l_rect, l_text))
+                elif (l_rect.y1 <= margins["header_dist"] + 22) or (l_rect.y0 >= margins["page_h"] - margins["footer_dist"] - 22):
+                    if len(l_text) > 12:
+                        body_text_rects.append((l_rect, l_text))
+                    else:
+                        header_footer_rects.append((l_rect, l_text))
+                else:
+                    body_text_rects.append((l_rect, l_text))
+
+            page_body_out_of_bounds = False
+            out_reasons = []
+
+            for cm_r in course_map_images:
+                if (cm_r.x0 < m_left - cm_tol) or (cm_r.x1 > m_right + cm_tol) or (cm_r.y0 < m_top - cm_tol) or (cm_r.y1 > m_bottom + cm_tol):
+                    page_body_out_of_bounds = True
+                    out_reasons.append("內文大圖(課程地圖)超出邊界")
+                    break
+
+            for h_rect, h_str in heading_rects:
+                if (h_rect.x0 < m_left - tol) or (h_rect.x1 > m_right + tol) or (h_rect.y0 < m_top - tol) or (h_rect.y1 > m_bottom + tol):
+                    page_body_out_of_bounds = True
+                    out_reasons.append(f"標題「{h_str[:12]}」超出邊界")
+                    break
+
+            if page_body_out_of_bounds:
+                errors.append((f"PDF第{page_idx+1}頁內文突出至邊界外({'、'.join(out_reasons)})", DEDUCT_PER_ERROR))
+
+            page_hf_conflict = False
+            conflict_reasons = []
+
+            for hf_rect, hf_str in header_footer_rects:
+                for t_rect, t_str in body_text_rects:
+                    if t_rect.intersects(hf_rect):
+                        page_hf_conflict = True
+                        conflict_reasons.append(f"內文「{t_str[:8]}」與頁首/頁尾「{hf_str[:8]}」重疊")
+                        break
+                if not page_hf_conflict:
+                    for cm_r in course_map_images:
+                        if cm_r.intersects(hf_rect):
+                            page_hf_conflict = True
+                            conflict_reasons.append(f"課程地圖大圖與頁首/頁尾「{hf_str[:8]}」重疊")
+                            break
+                if page_hf_conflict:
+                    break
+
+            if not page_hf_conflict:
+                extreme_top_y = 12.0
+                extreme_bottom_y = margins["page_h"] - 12.0
+                for t_rect, t_str in body_text_rects:
+                    if t_rect.y0 < extreme_top_y or t_rect.y1 > extreme_bottom_y:
+                        page_hf_conflict = True
+                        conflict_reasons.append(f"內文「{t_str[:10]}」侵入頁首/頁尾區域")
+                        break
+                if not page_hf_conflict:
+                    for cm_r in course_map_images:
+                        if cm_r.y0 < extreme_top_y or cm_r.y1 > extreme_bottom_y:
+                            page_hf_conflict = True
+                            conflict_reasons.append("課程地圖大圖侵入頁首/頁尾區域")
+                            break
+
+            if page_hf_conflict:
+                errors.append((f"PDF第{page_idx+1}頁內文與頁首/頁尾互相干涉({'、'.join(conflict_reasons)})", DEDUCT_PER_ERROR))
+
+    outside_objects_count = max(docx_outside_objects, pdf_outside_objects_count)
+    if outside_objects_count < MIN_OUTSIDE_OBJECTS:
+        errors.append((f"邊界外物件/照片不足3個(排除頁碼圖示後僅偵測到 {outside_objects_count} 個)", DEDUCT_PER_ERROR))
+
+    # --- 3. 逐處檢查三個避頭尾解除錨點是否皆出現在行首（每少 1 處扣 5 分） ---
+    anchor1_ok = any(l_text.startswith("、寫作、閱讀、程式設計") for _, l_text, _ in all_extracted_lines)
+    anchor2_ok = any(l_text.startswith("。") for _, l_text, _ in all_extracted_lines)
+    anchor3_ok = any(l_text.startswith("」就是一所最大的學校") for _, l_text, _ in all_extracted_lines)
+
+    if not anchor1_ok:
+        errors.append(("避頭尾設定錯誤：內文第3頁「、寫作、閱讀、程式設計」的「、」未在行首", DEDUCT_PER_ERROR))
+    if not anchor2_ok:
+        errors.append(("避頭尾設定錯誤：內文第3頁「人生觀念。」的「。」未在行首", DEDUCT_PER_ERROR))
+    if not anchor3_ok:
+        errors.append(("避頭尾設定錯誤：內文第5頁「因為「社會」」的「」」未在行首", DEDUCT_PER_ERROR))
+
+    # --- 4. 逐行檢查標點符號是否與文字佔相同寬度（每有一行壓縮扣 5 分） ---
+    for page_idx, line_text, line_obj in all_extracted_lines:
+        if len(line_text) < 18:
+            continue
+        spans = line_obj.get("spans", [])
+        line_width = pymupdf.Rect(line_obj["bbox"]).width
+        avg_font_size = sum(s.get("size", 12) for s in spans) / max(1, len(spans))
+        has_punct = any(ch in FULLWIDTH_PUNCTUATIONS for ch in line_text)
+
+        if has_punct and avg_font_size > 0:
+            expected_equal_width = len(line_text) * avg_font_size
+            if (line_width / expected_equal_width) < 0.88:
+                errors.append((f"PDF第{page_idx+1}頁標點未與文字佔相同寬度(「{line_text[:10]}...」)", DEDUCT_PER_ERROR))
+
+    doc.close()
+    return errors, outside_objects_count
+
+
+def grade_all():
+    if not os.path.exists(TEMPLATE_DOCX):
+        print(f"找不到標準答案 Word 檔：{TEMPLATE_DOCX}")
+        return
+    if not os.path.exists(TEMPLATE_PDF):
+        print(f"找不到標準答案 PDF 檔：{TEMPLATE_PDF}")
+        return
+
+    os.makedirs(SUBMISSIONS_DIR, exist_ok=True)
+    margins, template_headings, template_toc_items, template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras = get_template_margins_and_rules(TEMPLATE_DOCX)
+
+    files = os.listdir(SUBMISSIONS_DIR)
+    student_ids = sorted(set(Path(f).stem for f in files if f.endswith((".docx", ".pdf")) and not f.startswith("~$")))
+
+    if not student_ids:
+        print(f"請將學生的 .docx 與 .pdf 檔案放入「{SUBMISSIONS_DIR}」資料夾後再執行！")
+        return
+
+    results = []
+    for sid in student_ids:
+        docx_path = os.path.join(SUBMISSIONS_DIR, f"{sid}.docx")
+        pdf_path = os.path.join(SUBMISSIONS_DIR, f"{sid}.pdf")
+        all_error_items = []
+        outside_cnt = 0
+        docx_has_pmingliu = False
+        docx_outside_objects = 0
+
+        if not os.path.exists(docx_path):
+            all_error_items.append((f"缺交 .docx 原始檔(-{DEDUCT_MISSING_FILE}分)", DEDUCT_MISSING_FILE))
+        if not os.path.exists(pdf_path):
+            all_error_items.append((f"缺交 .pdf 檔案(-{DEDUCT_MISSING_FILE}分)", DEDUCT_MISSING_FILE))
+
+        if os.path.exists(docx_path):
+            docx_errs, docx_has_pmingliu, docx_outside_objects = check_docx_structure(
+                docx_path, template_headings, template_toc_items, margins,
+                template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
+            )
+            all_error_items.extend(docx_errs)
+
+        if os.path.exists(pdf_path):
+            pdf_errs, outside_cnt = check_pdf_typography_and_layout(
+                pdf_path, margins, docx_has_pmingliu, template_headings, docx_outside_objects
+            )
+            all_error_items.extend(pdf_errs)
+        else:
+            outside_cnt = docx_outside_objects
+
+        total_deduction = sum(pts for _, pts in all_error_items)
+        error_msgs = [msg for msg, _ in all_error_items]
+        error_count = len(all_error_items)
+        final_score = max(0, MAX_SCORE - total_deduction)
+
+        results.append({
+            "學號/檔名": sid,
+            "最終成績": final_score,
+            "錯誤項目數": error_count,
+            "邊界外物件組數": outside_cnt,
+            "扣分明細(無超連結-40/缺檔-10/缺目錄項-10/其餘-5)": "；".join(error_msgs) if error_msgs else "全對（無扣分）"
+        })
+
+    df = pd.DataFrame(results)
+    df.to_excel(OUTPUT_EXCEL, index=False)
+    print(f"批改完成！共批改 {len(results)} 份作業，結果已匯出至：{OUTPUT_EXCEL}")
+    print(df.to_string(index=False))
+
+
+if __name__ == "__main__":
+    grade_all()
