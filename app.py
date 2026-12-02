@@ -8,6 +8,7 @@ st.set_page_config(page_title="科技領域個人申請履歷作業自動預檢�
 
 st.title("📄 科技領域個人申請履歷作業自動預檢系統")
 st.markdown("請同時上傳你的 **`.docx` Word 原始檔** 與 **`.pdf` 轉檔成果**，系統將依據標準答案自動檢測版面、目錄、字型與內文規則並估算分數。")
+st.error("⚠️ **重要繳交規定：預檢成績未滿 60 分者一律不收件！若未修正達標，期末成績將以 39 分以下計算。**")
 
 @st.cache_resource
 def load_template_rules():
@@ -73,7 +74,11 @@ if uploaded_files:
             if not all_error_items:
                 st.success("🎉 恭喜！完全符合所有排版與格式規範，預估滿分 100 分！")
             else:
-                st.warning("⚠️ 偵測到以下可改進項目，請依據明細修改後重新上傳測試：")
+                if final_score < 60:
+                    st.error(f"🚨 **未達繳交標準（未滿 60 分不收件）！** 目前預估僅 **{final_score} 分**，請務必依據下方明細修改至 **60 分以上**再繳交，否則期末成績將以 **39 分以下**計算！")
+                else:
+                    st.warning("⚠️ 偵測到以下可改進項目（已達 60 分收件門檻，仍建議繼續修正爭取高分）：")
+
                 df_err = pd.DataFrame(
                     [{"序號": i + 1, "扣分原因明細": msg, "扣分": f"-{pts} 分"} for i, (msg, pts) in enumerate(all_error_items)]
                 )
