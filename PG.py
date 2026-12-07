@@ -27,6 +27,9 @@ FORBIDDEN_FONTS = {"新細明體", "細明體", "pmingliu", "pmingliu-extb", "mi
 FLEXIBLE_HEADING_PREFIX = "課程地圖"
 COURSE_MAP_REQUIRED_PT = 14.0
 
+# 規定「與前段距離 2 行」的階層二標題清單
+H2_SPACE_BEFORE_2LINES_TITLES = {"家庭背景", "求學歷程", "未來展望"}
+
 # 常見全形標點符號（用來驗證標點與文字是否佔相同寬度）
 FULLWIDTH_PUNCTUATIONS = set("，。、；：？！「」『』（）《》〈〉—…．")
 
@@ -130,6 +133,86 @@ def extract_styles_font_size_map(z_file):
     return style_sz_map, default_sz_pt
 
 
+def extract_styles_spacing_map(z_file):
+    """從 styles.xml 讀取各樣式與預設段落的「與前段距離 (beforeLines / before)」設定"""
+    default_sp = {"before_lines": 0, "before_pt": 0.0}
+    style_sp_map = {}
+    if "word/styles.xml" not in z_file.namelist():
+        return style_sp_map, default_sp
+
+    styles_root = ET.fromstring(z_file.read("word/styles.xml"))
+    def_sp = styles_root.find(".//w:docDefaults/w:pPrDefault/w:pPr/w:spacing", NS)
+    if def_sp is not None:
+        if f"{W_NS}beforeLines" in def_sp.attrib:
+            default_sp["before_lines"] = int(def_sp.attrib[f"{W_NS}beforeLines"])
+        if f"{W_NS}before" in def_sp.attrib:
+            default_sp["before_pt"] = round(int(def_sp.attrib[f"{W_NS}before"]) / 20.0, 1)
+
+    for st in styles_root.findall(".//w:style", NS):
+        st_id = st.attrib.get(f"{W_NS}styleId", "")
+        sp = st.find(".//w:pPr/w:spacing", NS)
+        if st_id and sp is not None:
+            st_dict = {}
+            if f"{W_NS}beforeLines" in sp.attrib:
+                st_dict["before_lines"] = int(sp.attrib[f"{W_NS}beforeLines"])
+                st_dict["before_pt"] = 0.0
+            elif f"{W_NS}before" in sp.attrib:
+                st_dict["before_pt"] = round(int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
+                st_dict["before_lines"] = 0
+            if st_dict:
+                style_sp_map[st_id] = st_dict
+
+    return style_sp_map, default_sp
+
+
+def parse_xml_space_before(p_elem, style_sp_map, default_sp):
+    """解析段落實際生效的「與前段距離」設定"""
+    ppr = p_elem.find("w:pPr", NS)
+    style_id = "Normal"
+    if ppr is not None:
+        pstyle = ppr.find("w:pStyle", NS)
+        if pstyle is not None:
+            style_id = pstyle.attrib.get(f"{W_NS}val", "Normal")
+
+    sp_state = dict(default_sp)
+    if style_id in style_sp_map:
+        sp_state.update(style_sp_map[style_id])
+
+    if ppr is not None:
+        sp = ppr.find("w:spacing", NS)
+        if sp is not None:
+            if f"{W_NS}beforeLines" in sp.attrib:
+                sp_state["before_lines"] = int(sp.attrib[f"{W_NS}beforeLines"])
+                sp_state["before_pt"] = 0.0
+            elif f"{W_NS}before" in sp.attrib:
+                sp_state["before_pt"] = round(int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
+                sp_state["before_lines"] = 0
+
+    return sp_state
+
+
+def check_space_before_two_lines(sp_state):
+    """
+    檢查「與前段距離」是否為 2 行（beforeLines == 200，容許 ±2；或以 pt 設定約 24pt~38pt 之間）。
+    回傳 (是否合格, 人類可讀描述字串)
+    """
+    bl = sp_state.get("before_lines", 0)
+    bp = sp_state.get("before_pt", 0.0)
+
+    if bl > 0:
+        lines_val = bl / 100.0
+        desc = f"{lines_val:g}行"
+        is_ok = abs(bl - 200) <= 2
+        return is_ok, desc
+    elif bp > 0.5:
+        desc = f"{bp:g}pt"
+        # Word 中 12pt~16pt 字級的 2 行高度約介於 24pt ~ 38pt 之間
+        is_ok = (23.5 <= bp <= 38.5)
+        return is_ok, desc
+    else:
+        return False, "0行"
+
+
 def get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt):
     """取得段落中每個非空白字元組 (text, font_size_pt)"""
     ppr = p_elem.find("w:pPr", NS)
@@ -224,7 +307,6 @@ def count_docx_outside_anchors(z_file, margins):
                 continue
             w_pt = int(extent.attrib.get("cx", "0")) / emu_per_pt
             h_pt = int(extent.attrib.get("cy", "0")) / emu_per_pt
-            # 細長箭頭或線條可能一邊很細(0~3pt)，只要最長邊 > 10pt 即算有效物件
             if max(w_pt, h_pt) < 10:
                 continue
             if w_pt > content_w * 0.80 and h_pt > content_h * 0.65:
@@ -520,7 +602,7 @@ def check_docx_structure(
     docx_path, template_headings, template_toc_items, margins,
     template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
 ):
-    """檢查 .docx 結構、目錄、字型、縮排、第3-7頁內文文字以及課程地圖括號與14pt字級"""
+    """檢查 .docx 結構、目錄、字型、縮排、階層二標題與前段距離2行、第3-7頁內文文字以及課程地圖括號與14pt字級"""
     errors = []
     has_toc_field = False
     docx_has_pmingliu = False
@@ -531,6 +613,7 @@ def check_docx_structure(
     with zipfile.ZipFile(docx_path, "r") as z:
         style_ind_map, default_ind = extract_styles_indent_map(z)
         style_sz_map, default_sz_pt = extract_styles_font_size_map(z)
+        style_sp_map, default_sp = extract_styles_spacing_map(z)
         doc_xml = ET.fromstring(z.read("word/document.xml"))
         toc_entries = extract_toc_items_from_xml(doc_xml)
         docx_outside_objects = count_docx_outside_anchors(z, margins)
@@ -553,6 +636,7 @@ def check_docx_structure(
 
         checked_toc_course_map_sz = False
         checked_heading_course_map_sz = False
+        checked_h2_spacing_titles = set()
 
         for p_elem in doc_xml.findall(".//w:p", NS):
             p_texts = []
@@ -588,16 +672,25 @@ def check_docx_structure(
                 sample = full_p_text[:12]
                 errors.append((f"段落含細明體/新細明體(「{sample}...」使用{','.join(sorted(p_forbidden_fonts))})", DEDUCT_PER_ERROR))
 
+            ppr = p_elem.find("w:pPr", NS)
+            style_id = ""
+            if ppr is not None:
+                pstyle = ppr.find("w:pStyle", NS)
+                if pstyle is not None:
+                    style_id = pstyle.attrib.get(f"{W_NS}val", "")
+            is_toc_line = style_id.lower().startswith("toc") or any(
+                ins.text and "PAGEREF" in ins.text.upper() for ins in p_elem.findall(".//w:instrText", NS)
+            )
+
+            # 檢查三個階層二標題（家庭背景、求學歷程、未來展望）是否設定「與前段距離 2 行」
+            if (not is_toc_line) and (full_p_text in H2_SPACE_BEFORE_2LINES_TITLES) and (full_p_text not in checked_h2_spacing_titles):
+                checked_h2_spacing_titles.add(full_p_text)
+                sp_state = parse_xml_space_before(p_elem, style_sp_map, default_sp)
+                sp_ok, sp_desc = check_space_before_two_lines(sp_state)
+                if not sp_ok:
+                    errors.append((f"階層二標題「{full_p_text}」需設定與前段距離2行(目前為{sp_desc})", DEDUCT_PER_ERROR))
+
             if full_p_text.startswith(FLEXIBLE_HEADING_PREFIX) and len(full_p_text) > len(FLEXIBLE_HEADING_PREFIX):
-                ppr = p_elem.find("w:pPr", NS)
-                style_id = ""
-                if ppr is not None:
-                    pstyle = ppr.find("w:pStyle", NS)
-                    if pstyle is not None:
-                        style_id = pstyle.attrib.get(f"{W_NS}val", "")
-                is_toc_line = style_id.lower().startswith("toc") or any(
-                    ins.text and "PAGEREF" in ins.text.upper() for ins in p_elem.findall(".//w:instrText", NS)
-                )
                 runs_sz = get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt)
                 sz_ok, wrong_szs = check_course_map_suffix_font_size(runs_sz, COURSE_MAP_REQUIRED_PT)
                 if is_toc_line and not checked_toc_course_map_sz:
@@ -839,7 +932,6 @@ def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, templa
 
         for d in page.get_drawings():
             r = d["rect"]
-            # 細長箭頭或線條可能一邊很細，只要最長邊 > 10pt 且兩邊 > 0.5pt 即納入向量圖形
             if max(r.width, r.height) > 10 and min(r.width, r.height) > 0.5:
                 vector_rects.append(r)
 
