@@ -51,7 +51,7 @@ def contains_cjk(text):
 
 
 def is_page_number_token(text):
-    """判斷字串是否為頁碼（包含阿拉伯數字 1~99 或羅馬數字 i, ii, iii, iv, v, vi...）"""
+    """判斷字串是否為頁碼（包含阿拉伯數字 00~99 或羅馬數字 i, ii, iii, iv, v, vi...）"""
     t = text.strip()
     if not t or len(t) > 5:
         return False
@@ -207,7 +207,6 @@ def check_space_before_two_lines(sp_state):
         return is_ok, desc
     elif bp > 0.5:
         desc = f"{bp:g}pt"
-        # Word 中 12pt~16pt 字級的 2 行高度約介於 24pt ~ 38pt 之間
         is_ok = (23.5 <= bp <= 38.5)
         return is_ok, desc
     else:
@@ -936,63 +935,86 @@ def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, templa
             if max(r.width, r.height) > 10 and min(r.width, r.height) > 0.5:
                 vector_rects.append(r)
 
-        # --- 第一步：精準鎖定該頁「頁碼文字方塊」及「正下方單一頁碼底圖」 ---
+        # --- 第一步（僅針對內文頁 PDF 第 3 頁起）： ---
+        # (A) 嚴格檢查「頁首是否多出頁碼」（每頁扣 5 分）
+        # (B) 嚴格檢查「右下角頁碼底圖內是否疊有正確頁碼文字方塊」（每頁扣 5 分）
         badge_text_rects = []
         badge_base_img_indices = set()
 
         if page_idx >= 2:
             expected_page_num = str(page_idx - 1)
+            header_zone_bottom = m_top + 15.0  # 頁首區域（包含上邊界外及頂端附近）
+            footer_zone_top = margins["page_h"] * 0.65  # 頁面下半部（右下角頁碼區）
+
+            # (A) 檢查頁首是否誤放頁碼數字（如 00, 1, 2, 3, 4, 5, 6 或羅馬數字）
+            header_page_num_tokens = []
+            for s_bbox, s_txt in span_items:
+                if is_page_number_token(s_txt) and s_bbox.y1 <= header_zone_bottom:
+                    header_page_num_tokens.append(s_txt)
+            if header_page_num_tokens:
+                errors.append((
+                    f"內文第{expected_page_num}頁(PDF第{page_idx+1}頁)頁首多出頁碼({','.join(header_page_num_tokens)})",
+                    DEDUCT_PER_ERROR
+                ))
+
+            # (B) 檢查右下角（頁面下半部）底圖裡面是否確實有對應的頁碼文字方塊
+            # 1. 先找出所有位於頁面下半部且符合當前頁碼的文字方塊
+            bottom_num_rects = []
+            for s_bbox, s_txt in span_items:
+                if s_bbox.y0 >= footer_zone_top and expected_page_num in s_txt and len(s_txt) <= 3:
+                    bottom_num_rects.append(s_bbox)
+
+            # 2. 找出位於頁面下半部邊界外（或靠近右下角）的候選頁碼底圖
+            candidate_badge_imgs = []
+            for idx, img_r in enumerate(image_rects):
+                img_cx = (img_r.x0 + img_r.x1) / 2
+                # 排除正中央大型主圖
+                if (m_left <= img_cx <= m_right) and (img_r.width * img_r.height > content_w * content_h * 0.45):
+                    continue
+                if img_r.y0 >= footer_zone_top:
+                    img_is_outside = (
+                        (img_r.x0 < m_left - tol) or (img_r.x1 > m_right + tol) or
+                        (img_r.y0 < m_top - tol) or (img_r.y1 > m_bottom + tol)
+                    )
+                    if img_is_outside:
+                        candidate_badge_imgs.append((idx, img_r))
+
             has_valid_page_badge = False
 
-            for s_bbox, s_txt in span_items:
-                if expected_page_num in s_txt and len(s_txt) <= 3:
-                    overlaps_img = any(s_bbox.intersects(img_r) for img_r in image_rects)
-                    is_outside = (
-                        (s_bbox.x0 < m_left - tol) or (s_bbox.x1 > m_right + tol) or
-                        (s_bbox.y0 < m_top - tol) or (s_bbox.y1 > m_bottom + tol)
-                    )
-                    if overlaps_img or is_outside:
-                        has_valid_page_badge = True
-                        badge_text_rects.append(s_bbox)
-
-            for b_rect in badge_text_rects:
+            # 3. 驗證：頁碼文字方塊的中心點必須落在右下角底圖範圍內（或緊密重疊）
+            for b_rect in bottom_num_rects:
                 center_pt = pymupdf.Point((b_rect.x0 + b_rect.x1) / 2, (b_rect.y0 + b_rect.y1) / 2)
                 best_idx = None
                 best_area = float("inf")
-                for idx, img_r in enumerate(image_rects):
-                    img_cx = (img_r.x0 + img_r.x1) / 2
-                    if (m_left <= img_cx <= m_right) and (img_r.width * img_r.height > content_w * content_h * 0.45):
-                        continue
+                for idx, img_r in candidate_badge_imgs:
                     if img_r.contains(center_pt) or img_r.intersects(b_rect):
                         area = img_r.width * img_r.height
                         if area < best_area:
                             best_area = area
                             best_idx = idx
                 if best_idx is not None:
+                    has_valid_page_badge = True
+                    badge_text_rects.append(b_rect)
                     badge_base_img_indices.add(best_idx)
 
-            if not has_valid_page_badge:
-                for idx, img_r in enumerate(image_rects):
-                    img_cx = (img_r.x0 + img_r.x1) / 2
-                    if (m_left <= img_cx <= m_right) and (img_r.width * img_r.height > content_w * content_h * 0.45):
-                        continue
-                    img_is_outside = (
-                        (img_r.x0 < m_left - tol) or (img_r.x1 > m_right + tol) or
-                        (img_r.y0 < m_top - tol) or (img_r.y1 > m_bottom + tol)
-                    )
-                    if img_is_outside:
-                        has_overlay_text = any(s_bbox.intersects(img_r) for s_bbox, _ in span_items)
-                        has_overlay_vector = any(
-                            v_r.intersects(img_r) and v_r.width < img_r.width * 0.9
-                            for v_r in vector_rects
-                        )
-                        if has_overlay_text or has_overlay_vector:
-                            has_valid_page_badge = True
-                            badge_base_img_indices.add(idx)
-                            break
+            # 若沒有底圖但右下角邊界外有獨立頁碼文字方塊，亦記錄（避免重複扣分，若底圖存在但裡面無文字則必判不合格）
+            if not has_valid_page_badge and not candidate_badge_imgs:
+                for b_rect in bottom_num_rects:
+                    if (b_rect.x0 < m_left - tol) or (b_rect.x1 > m_right + tol) or (b_rect.y1 > m_bottom + tol):
+                        has_valid_page_badge = True
+                        badge_text_rects.append(b_rect)
 
             if not has_valid_page_badge:
-                errors.append((f"內文第{expected_page_num}頁(PDF第{page_idx+1}頁)缺少「底圖+頁碼文字方塊」或頁碼錯誤", DEDUCT_PER_ERROR))
+                if candidate_badge_imgs:
+                    errors.append((
+                        f"內文第{expected_page_num}頁(PDF第{page_idx+1}頁)右下角圖案內缺少頁碼「{expected_page_num}」",
+                        DEDUCT_PER_ERROR
+                    ))
+                else:
+                    errors.append((
+                        f"內文第{expected_page_num}頁(PDF第{page_idx+1}頁)右下角缺少「底圖+頁碼文字方塊」",
+                        DEDUCT_PER_ERROR
+                    ))
 
         # --- 第二步：統計「邊界外物件或照片」與識別「課程地圖主圖」 ---
         course_map_images = []
