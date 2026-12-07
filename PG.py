@@ -2,16 +2,17 @@ import os
 import re
 import zipfile
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 import docx
 import pymupdf
 import pandas as pd
 
 # ================= 設定區 =================
-TEMPLATE_DOCX = "S20100-1151109.docx"  # 標準答案 Word 檔
-TEMPLATE_PDF = "S20100-1151109.pdf"    # 標準答案 PDF 檔
-SUBMISSIONS_DIR = "submissions"        # 學生作業資料夾（放 .docx 與 .pdf）
-OUTPUT_EXCEL = "成績總表_自動批改結果.xlsx"
+TEMPLATE_DOCX = "S20100-1151109.docx"        # 標準答案 Word 檔
+TEMPLATE_PDF = "S20100-1151109.pdf"          # 標準答案 PDF 檔
+SUBMISSIONS_DIR = "submissions"              # 學生作業資料夾（放 .docx 與 .pdf）
+OUTPUT_EXCEL_PREFIX = "成績總表_自動批改結果"  # 匯出 Excel 檔名前綴（後方將自動加上時間戳記）
 
 MAX_SCORE = 100
 DEDUCT_PER_ERROR = 5           # 一般格式/排版/內文文字修改錯誤每項扣 5 分
@@ -1211,9 +1212,12 @@ def grade_all():
             "扣分明細(無超連結-40/缺檔-10/缺目錄項-10/其餘-5)": "；".join(error_msgs) if error_msgs else "全對（無扣分）"
         })
 
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_excel_path = f"{OUTPUT_EXCEL_PREFIX}_{timestamp}.xlsx"
+
     df = pd.DataFrame(results)
-    df.to_excel(OUTPUT_EXCEL, index=False)
-    print(f"批改完成！共批改 {len(results)} 份作業，結果已匯出至：{OUTPUT_EXCEL}")
+    df.to_excel(output_excel_path, index=False)
+    print(f"批改完成！共批改 {len(results)} 份作業，結果已匯出至：{output_excel_path}")
     print(df.to_string(index=False))
 
 
