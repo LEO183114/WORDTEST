@@ -26,10 +26,14 @@ FORBIDDEN_FONTS = {"新細明體", "細明體", "pmingliu", "pmingliu-extb", "mi
 
 # 允許彈性修改括號內科系的標題前綴與規定字級
 FLEXIBLE_HEADING_PREFIX = "課程地圖"
-COURSE_MAP_REQUIRED_PT = 14.0
+COURSE_MAP_TITLE_PT = 18.0     # 「課程地圖」四個字須與其他次標題（求學歷程、比賽經歷等）相同為 18pt
+COURSE_MAP_REQUIRED_PT = 14.0  # 「課程地圖」後方的括號與科系文字須為 14pt
 
 # 規定「與前段距離 2 行」的階層二標題清單
 H2_SPACE_BEFORE_2LINES_TITLES = {"家庭背景", "求學歷程", "未來展望"}
+
+# 規定表格固定行高 (pt)
+TABLE_REQUIRED_ROW_HEIGHT_PT = 22.0
 
 # 常見全形標點符號（用來驗證標點與文字是否佔相同寬度）
 FULLWIDTH_PUNCTUATIONS = set("，。、；：？！「」『』（）《》〈〉—…．")
@@ -192,6 +196,41 @@ def parse_xml_space_before(p_elem, style_sp_map, default_sp):
     return sp_state
 
 
+def check_tables_row_height(body_elem, required_height_pt=22.0):
+    """
+    逐一檢查文件中所有表格：
+    每一列是否設定「固定行高 (w:hRule='exact')」且高度為 22pt（容許 ±0.5pt）。
+    """
+    errors = []
+    tables = body_elem.findall(".//w:tbl", NS)
+    for t_idx, tbl in enumerate(tables, start=1):
+        rows = tbl.findall("./w:tr", NS)
+        bad_row_msgs = []
+        for r_idx, tr in enumerate(rows, start=1):
+            tr_pr = tr.find("w:trPr", NS)
+            tr_height = tr_pr.find("w:trHeight", NS) if tr_pr is not None else None
+            if tr_height is None:
+                bad_row_msgs.append(f"第{r_idx}列未設定固定行高")
+            else:
+                h_rule = tr_height.attrib.get(f"{W_NS}hRule", "atLeast")
+                val_twips = int(tr_height.attrib.get(f"{W_NS}val", "0"))
+                val_pt = round(val_twips / 20.0, 1)
+                if h_rule != "exact":
+                    rule_label = "最小行高" if h_rule == "atLeast" else h_rule
+                    bad_row_msgs.append(f"第{r_idx}列設為{rule_label}{val_pt:g}pt(非固定行高)")
+                elif abs(val_pt - required_height_pt) > 0.5:
+                    bad_row_msgs.append(f"第{r_idx}列固定行高為{val_pt:g}pt(應為{required_height_pt:g}pt)")
+
+        if bad_row_msgs:
+            detail_preview = "、".join(bad_row_msgs[:3]) + ("..." if len(bad_row_msgs) > 3 else "")
+            errors.append((
+                f"第{t_idx}個表格未設定固定行高{required_height_pt:g}pt({detail_preview})",
+                DEDUCT_PER_ERROR
+            ))
+
+    return errors
+
+
 def check_space_before_two_lines(sp_state):
     """
     檢查「與前段距離」是否為 2 行（beforeLines == 200，容許 ±2；或以 pt 設定約 24pt~38pt 之間）。
@@ -250,10 +289,12 @@ def get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt):
     return result
 
 
-def check_course_map_suffix_font_size(runs_with_sz, required_pt=14.0):
+def check_course_map_font_sizes(runs_with_sz, is_toc=False, title_pt=18.0, suffix_pt=14.0):
     """
-    檢查「課程地圖」之後的括號及科系文字（排除末尾頁碼數字）字體大小是否皆為 14pt。
-    回傳 (是否全部符合 14pt, 實際偵測到的非 14pt 字級集合)
+    檢查「課程地圖」標題段落字體大小：
+    1. 若為內文次標題（非目錄），「課程地圖」四個字須與其他次標題（求學歷程、比賽經歷等）相同為 18pt。
+    2. 「課程地圖」之後的括號及科系文字（排除末尾頁碼數字）字體大小須為 14pt。
+    回傳 (前綴字級是否合格, 前綴錯誤字級列表, 後綴括號字級是否合格, 後綴錯誤字級列表)
     """
     char_sz_list = []
     for txt, sz in runs_with_sz:
@@ -267,19 +308,31 @@ def check_course_map_suffix_font_size(runs_with_sz, required_pt=14.0):
     m_suffix = re.search(r"\s*\d{1,2}\s*$", full_str)
     end_idx = m_suffix.start() if m_suffix else len(char_sz_list)
 
-    wrong_sizes = set()
+    wrong_prefix_sizes = set()
+    if not is_toc:
+        for ch, sz in char_sz_list[:start_idx]:
+            if ch.strip():
+                if abs(sz - title_pt) > 0.4:
+                    wrong_prefix_sizes.add(f"{sz:g}pt")
+
+    wrong_suffix_sizes = set()
     for ch, sz in char_sz_list[start_idx:end_idx]:
         if ch.strip():
-            if abs(sz - required_pt) > 0.4:
-                wrong_sizes.add(f"{sz:g}pt")
+            if abs(sz - suffix_pt) > 0.4:
+                wrong_suffix_sizes.add(f"{sz:g}pt")
 
-    return (len(wrong_sizes) == 0), sorted(wrong_sizes)
+    return (
+        (len(wrong_prefix_sizes) == 0),
+        sorted(wrong_prefix_sizes),
+        (len(wrong_suffix_sizes) == 0),
+        sorted(wrong_suffix_sizes),
+    )
 
 
 def count_docx_outside_anchors(z_file, margins):
     """
     直接從 .docx 的 document.xml 與頁首/頁尾 XML 統計放置在邊界外的獨立浮動物件 (<wp:anchor>)，
-    支援細長線條/箭頭（最長邊大於 10pt 即計入），並排除純頁碼文字方塊及頁碼底圖。
+    同時檢查頁首/頁尾是否已設定 PAGE 頁碼功能變數。
     """
     emu_per_pt = 12700.0
     m_left = margins["left"]
@@ -292,12 +345,21 @@ def count_docx_outside_anchors(z_file, margins):
 
     xml_targets = [name for name in z_file.namelist() if name == "word/document.xml" or name.startswith("word/header") or name.startswith("word/footer")]
     total_outside = 0
+    has_footer_page_field = False
 
     for xml_name in xml_targets:
         root = ET.fromstring(z_file.read(xml_name))
         is_hf = xml_name != "word/document.xml"
-        anchors = root.findall(".//wp:anchor", NS)
 
+        if xml_name.startswith("word/footer"):
+            for fld in root.findall(".//w:fldSimple", NS):
+                if "PAGE" in fld.attrib.get(f"{W_NS}instr", "").upper():
+                    has_footer_page_field = True
+            for ins in root.findall(".//w:instrText", NS):
+                if ins.text and "PAGE" in ins.text.upper():
+                    has_footer_page_field = True
+
+        anchors = root.findall(".//wp:anchor", NS)
         anchor_boxes = []
         for anc in anchors:
             pos_h = anc.find("wp:positionH", NS)
@@ -360,7 +422,7 @@ def count_docx_outside_anchors(z_file, margins):
         else:
             total_outside += len(anchor_boxes)
 
-    return total_outside
+    return total_outside, has_footer_page_field
 
 
 def parse_xml_indent(p_elem, style_ind_map, default_ind):
@@ -602,7 +664,7 @@ def check_docx_structure(
     docx_path, template_headings, template_toc_items, margins,
     template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
 ):
-    """檢查 .docx 結構、目錄、字型、縮排、階層二標題與前段距離2行、第3-7頁內文文字以及課程地圖括號與14pt字級"""
+    """檢查 .docx 結構、目錄、字型、縮排、階層二標題與前段距離2行、表格固定行高22pt、第3-7頁內文文字以及課程地圖18pt與14pt字級"""
     errors = []
     has_toc_field = False
     docx_has_pmingliu = False
@@ -616,7 +678,7 @@ def check_docx_structure(
         style_sp_map, default_sp = extract_styles_spacing_map(z)
         doc_xml = ET.fromstring(z.read("word/document.xml"))
         toc_entries = extract_toc_items_from_xml(doc_xml)
-        docx_outside_objects = count_docx_outside_anchors(z, margins)
+        docx_outside_objects, has_footer_page_field = count_docx_outside_anchors(z, margins)
 
         default_east_asia = "新細明體"
         if "word/styles.xml" in z.namelist():
@@ -692,17 +754,28 @@ def check_docx_structure(
 
             if full_p_text.startswith(FLEXIBLE_HEADING_PREFIX) and len(full_p_text) > len(FLEXIBLE_HEADING_PREFIX):
                 runs_sz = get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt)
-                sz_ok, wrong_szs = check_course_map_suffix_font_size(runs_sz, COURSE_MAP_REQUIRED_PT)
+                pre_ok, wrong_pre, suf_ok, wrong_suf = check_course_map_font_sizes(
+                    runs_sz, is_toc=is_toc_line, title_pt=COURSE_MAP_TITLE_PT, suffix_pt=COURSE_MAP_REQUIRED_PT
+                )
                 if is_toc_line and not checked_toc_course_map_sz:
                     checked_toc_course_map_sz = True
-                    if not sz_ok:
-                        errors.append((f"目錄「課程地圖」括號及科系字體大小應為14pt(目前為{','.join(wrong_szs)})", DEDUCT_PER_ERROR))
+                    if not suf_ok:
+                        errors.append((f"目錄「課程地圖」括號及科系字體大小應為14pt(目前為{','.join(wrong_suf)})", DEDUCT_PER_ERROR))
                 elif not is_toc_line and not checked_heading_course_map_sz:
                     checked_heading_course_map_sz = True
-                    if not sz_ok:
-                        errors.append((f"標題「課程地圖」括號及科系字體大小應為14pt(目前為{','.join(wrong_szs)})", DEDUCT_PER_ERROR))
+                    if not pre_ok:
+                        errors.append((f"次標題「課程地圖」四字字體大小應與其他次標題相同為18pt(目前為{','.join(wrong_pre)})", DEDUCT_PER_ERROR))
+                    if not suf_ok:
+                        errors.append((f"標題「課程地圖」括號及科系字體大小應為14pt(目前為{','.join(wrong_suf)})", DEDUCT_PER_ERROR))
 
         body_elem = doc_xml.find("w:body", NS)
+
+        # --- 檢查所有表格是否設定「固定行高 22pt」 ---
+        table_errs = check_tables_row_height(
+            body_elem, required_height_pt=TABLE_REQUIRED_ROW_HEIGHT_PT
+        )
+        errors.extend(table_errs)
+
         in_profile_section = False
 
         for p_elem in body_elem.findall(".//w:p", NS):
@@ -835,10 +908,13 @@ def check_docx_structure(
             if idx not in used_toc_idx:
                 errors.append((f"目錄多出非標準項目「{st_title}」(第{st_page}頁)", DEDUCT_PER_ERROR))
 
-    return errors, docx_has_pmingliu, docx_outside_objects
+    return errors, docx_has_pmingliu, docx_outside_objects, has_footer_page_field
 
 
-def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, template_headings, docx_outside_objects=0):
+def check_pdf_typography_and_layout(
+    pdf_path, margins, docx_has_pmingliu, template_headings,
+    docx_outside_objects=0, has_footer_page_field=False
+):
     """
     透過實際輸出的 PDF 驗證，回傳 ([(錯誤說明, 扣分), ...], 邊界外物件數量)
     """
@@ -937,16 +1013,16 @@ def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, templa
 
         # --- 第一步（僅針對內文頁 PDF 第 3 頁起）： ---
         # (A) 嚴格檢查「頁首是否多出頁碼」（每頁扣 5 分）
-        # (B) 嚴格檢查「右下角頁碼底圖內是否疊有正確頁碼文字方塊」（每頁扣 5 分）
+        # (B) 檢查「右下角頁碼底圖內是否疊有頁碼文字方塊」（相容藝術字型如 Chiller 將 2 辨識成 Z、5 辨識成 S）
         badge_text_rects = []
         badge_base_img_indices = set()
 
         if page_idx >= 2:
             expected_page_num = str(page_idx - 1)
-            header_zone_bottom = m_top + 15.0  # 頁首區域（包含上邊界外及頂端附近）
-            footer_zone_top = margins["page_h"] * 0.65  # 頁面下半部（右下角頁碼區）
+            header_zone_bottom = m_top + 15.0
+            footer_zone_top = margins["page_h"] * 0.65
 
-            # (A) 檢查頁首是否誤放頁碼數字（如 00, 1, 2, 3, 4, 5, 6 或羅馬數字）
+            # (A) 檢查頁首是否誤放頁碼數字
             header_page_num_tokens = []
             for s_bbox, s_txt in span_items:
                 if is_page_number_token(s_txt) and s_bbox.y1 <= header_zone_bottom:
@@ -957,18 +1033,10 @@ def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, templa
                     DEDUCT_PER_ERROR
                 ))
 
-            # (B) 檢查右下角（頁面下半部）底圖裡面是否確實有對應的頁碼文字方塊
-            # 1. 先找出所有位於頁面下半部且符合當前頁碼的文字方塊
-            bottom_num_rects = []
-            for s_bbox, s_txt in span_items:
-                if s_bbox.y0 >= footer_zone_top and expected_page_num in s_txt and len(s_txt) <= 3:
-                    bottom_num_rects.append(s_bbox)
-
-            # 2. 找出位於頁面下半部邊界外（或靠近右下角）的候選頁碼底圖
+            # (B) 找出位於頁面下半部邊界外（或靠近右下角）的候選頁碼底圖
             candidate_badge_imgs = []
             for idx, img_r in enumerate(image_rects):
                 img_cx = (img_r.x0 + img_r.x1) / 2
-                # 排除正中央大型主圖
                 if (m_left <= img_cx <= m_right) and (img_r.width * img_r.height > content_w * content_h * 0.45):
                     continue
                 if img_r.y0 >= footer_zone_top:
@@ -979,30 +1047,48 @@ def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, templa
                     if img_is_outside:
                         candidate_badge_imgs.append((idx, img_r))
 
+            bottom_short_spans = [
+                (s_bbox, s_txt) for s_bbox, s_txt in span_items
+                if s_bbox.y0 >= footer_zone_top and len(s_txt.strip()) <= 3
+            ]
+
             has_valid_page_badge = False
 
-            # 3. 驗證：頁碼文字方塊的中心點必須落在右下角底圖範圍內（或緊密重疊）
-            for b_rect in bottom_num_rects:
-                center_pt = pymupdf.Point((b_rect.x0 + b_rect.x1) / 2, (b_rect.y0 + b_rect.y1) / 2)
-                best_idx = None
-                best_area = float("inf")
-                for idx, img_r in candidate_badge_imgs:
-                    if img_r.contains(center_pt) or img_r.intersects(b_rect):
-                        area = img_r.width * img_r.height
-                        if area < best_area:
-                            best_area = area
-                            best_idx = idx
-                if best_idx is not None:
-                    has_valid_page_badge = True
-                    badge_text_rects.append(b_rect)
-                    badge_base_img_indices.add(best_idx)
-
-            # 若沒有底圖但右下角邊界外有獨立頁碼文字方塊，亦記錄（避免重複扣分，若底圖存在但裡面無文字則必判不合格）
-            if not has_valid_page_badge and not candidate_badge_imgs:
-                for b_rect in bottom_num_rects:
-                    if (b_rect.x0 < m_left - tol) or (b_rect.x1 > m_right + tol) or (b_rect.y1 > m_bottom + tol):
+            for s_bbox, s_txt in bottom_short_spans:
+                if expected_page_num in s_txt:
+                    center_pt = pymupdf.Point((s_bbox.x0 + s_bbox.x1) / 2, (s_bbox.y0 + s_bbox.y1) / 2)
+                    best_idx = None
+                    best_area = float("inf")
+                    for idx, img_r in candidate_badge_imgs:
+                        if img_r.contains(center_pt) or img_r.intersects(s_bbox):
+                            area = img_r.width * img_r.height
+                            if area < best_area:
+                                best_area = area
+                                best_idx = idx
+                    if best_idx is not None:
                         has_valid_page_badge = True
-                        badge_text_rects.append(b_rect)
+                        badge_text_rects.append(s_bbox)
+                        badge_base_img_indices.add(best_idx)
+
+            if not has_valid_page_badge and candidate_badge_imgs and has_footer_page_field:
+                for idx, img_r in candidate_badge_imgs:
+                    inner_rect = pymupdf.Rect(img_r.x0 + 2, img_r.y0 + 2, img_r.x1 - 2, img_r.y1 - 2)
+                    for s_bbox, s_txt in bottom_short_spans:
+                        center_pt = pymupdf.Point((s_bbox.x0 + s_bbox.x1) / 2, (s_bbox.y0 + s_bbox.y1) / 2)
+                        if inner_rect.contains(center_pt):
+                            has_valid_page_badge = True
+                            badge_text_rects.append(s_bbox)
+                            badge_base_img_indices.add(idx)
+                            break
+                    if has_valid_page_badge:
+                        break
+
+            if not has_valid_page_badge and not candidate_badge_imgs:
+                for s_bbox, s_txt in bottom_short_spans:
+                    if expected_page_num in s_txt:
+                        if (s_bbox.x0 < m_left - tol) or (s_bbox.x1 > m_right + tol) or (s_bbox.y1 > m_bottom + tol):
+                            has_valid_page_badge = True
+                            badge_text_rects.append(s_bbox)
 
             if not has_valid_page_badge:
                 if candidate_badge_imgs:
@@ -1156,9 +1242,9 @@ def check_pdf_typography_and_layout(pdf_path, margins, docx_has_pmingliu, templa
     if not anchor3_ok:
         errors.append(("避頭尾設定錯誤：內文第5頁「因為「社會」」的「」」未在行首", DEDUCT_PER_ERROR))
 
-    # --- 4. 逐行檢查標點符號是否與文字佔相同寬度（每有一行壓縮扣 5 分） ---
+    # --- 4. 逐行檢查標點符號是否與文字佔相同寬度（僅針對內文頁第3頁起，排除第2頁目錄折行） ---
     for page_idx, line_text, line_obj in all_extracted_lines:
-        if len(line_text) < 18:
+        if page_idx < 2 or len(line_text) < 18:
             continue
         spans = line_obj.get("spans", [])
         line_width = pymupdf.Rect(line_obj["bbox"]).width
@@ -1200,6 +1286,7 @@ def grade_all():
         outside_cnt = 0
         docx_has_pmingliu = False
         docx_outside_objects = 0
+        has_footer_page_field = False
 
         if not os.path.exists(docx_path):
             all_error_items.append((f"缺交 .docx 原始檔(-{DEDUCT_MISSING_FILE}分)", DEDUCT_MISSING_FILE))
@@ -1207,7 +1294,7 @@ def grade_all():
             all_error_items.append((f"缺交 .pdf 檔案(-{DEDUCT_MISSING_FILE}分)", DEDUCT_MISSING_FILE))
 
         if os.path.exists(docx_path):
-            docx_errs, docx_has_pmingliu, docx_outside_objects = check_docx_structure(
+            docx_errs, docx_has_pmingliu, docx_outside_objects, has_footer_page_field = check_docx_structure(
                 docx_path, template_headings, template_toc_items, margins,
                 template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
             )
@@ -1215,7 +1302,8 @@ def grade_all():
 
         if os.path.exists(pdf_path):
             pdf_errs, outside_cnt = check_pdf_typography_and_layout(
-                pdf_path, margins, docx_has_pmingliu, template_headings, docx_outside_objects
+                pdf_path, margins, docx_has_pmingliu, template_headings,
+                docx_outside_objects, has_footer_page_field
             )
             all_error_items.extend(pdf_errs)
         else:
