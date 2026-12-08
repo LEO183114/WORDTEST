@@ -38,6 +38,7 @@ if uploaded_files:
             all_error_items = []
             docx_has_pmingliu = False
             docx_outside_objects = 0
+            has_footer_page_field = False
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 if docx_file is None:
@@ -46,7 +47,7 @@ if uploaded_files:
                     docx_path = os.path.join(tmpdir, docx_file.name)
                     with open(docx_path, "wb") as f:
                         f.write(docx_file.getbuffer())
-                    docx_errs, docx_has_pmingliu, docx_outside_objects = PG.check_docx_structure(
+                    docx_errs, docx_has_pmingliu, docx_outside_objects, has_footer_page_field = PG.check_docx_structure(
                         docx_path, template_headings, template_toc_items, margins,
                         template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
                     )
@@ -59,7 +60,8 @@ if uploaded_files:
                     with open(pdf_path, "wb") as f:
                         f.write(pdf_file.getbuffer())
                     pdf_errs, _ = PG.check_pdf_typography_and_layout(
-                        pdf_path, margins, docx_has_pmingliu, template_headings, docx_outside_objects
+                        pdf_path, margins, docx_has_pmingliu, template_headings,
+                        docx_outside_objects, has_footer_page_field
                     )
                     all_error_items.extend(pdf_errs)
 
