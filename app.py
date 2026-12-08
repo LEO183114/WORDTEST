@@ -11,7 +11,7 @@ st.markdown("請同時上傳你的 **`.docx` Word 原始檔** 與 **`.pdf` 轉�
 st.error("⚠️ **重要繳交規定：預檢成績未滿 60 分者一律不收件！若未修正達標，期末成績將以 39 分以下計算。**")
 
 @st.cache_resource
-def load_template_rules():
+def load_template_rules(cache_version="v2_toc_level"):
     return PG.get_template_margins_and_rules(PG.TEMPLATE_DOCX)
 
 if not os.path.exists(PG.TEMPLATE_DOCX) or not os.path.exists(PG.TEMPLATE_PDF):
