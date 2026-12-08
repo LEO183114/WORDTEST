@@ -79,9 +79,26 @@ def normalize_body_text(text):
     return cleaned
 
 
+def parse_toc_level_from_style(style_id):
+    """從段落樣式 ID 判斷目錄階層（例如 TOC1 -> 1, TOC2 -> 2, TOC3 -> 3），無法辨識回傳 None"""
+    m = re.match(r"^toc\s*(\d+)$", style_id.strip(), re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def parse_heading_level_from_style(style_name_or_id):
+    """從標題樣式名稱或 ID 判斷標題階層（例如 Heading 1 / 標題 1 -> 1），無法辨識回傳 None"""
+    m = re.search(r"(?:heading|標題)\s*(\d+)", style_name_or_id.strip(), re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return None
+
+
 def extract_toc_items_from_xml(doc_xml):
     """
     直接從底層 XML 萃取自動目錄項目（支援包在 <w:sdt> 內容控制項內的目錄），
+    回傳 [(標題文字, 頁碼, 目錄階層toc_level), ...]，
     只讀取樣式為 TOC 或帶有 PAGEREF 功能變數的目錄段落，徹底避免內文電話/地址誤判。
     """
     toc_items = []
@@ -112,8 +129,9 @@ def extract_toc_items_from_xml(doc_xml):
             if m:
                 title_part = m.group(1).strip()
                 page_num = int(m.group(2))
+                toc_level = parse_toc_level_from_style(style_id)
                 if title_part and contains_cjk(title_part) and 1 <= page_num <= 20:
-                    toc_items.append((title_part, page_num))
+                    toc_items.append((title_part, page_num, toc_level))
     return toc_items
 
 
@@ -170,6 +188,28 @@ def extract_styles_spacing_map(z_file):
     return style_sp_map, default_sp
 
 
+def extract_table_style_row_heights(z_file):
+    """從 styles.xml 讀取表格樣式（<w:style w:type="table">）定義的預設列高規則"""
+    tbl_style_heights = {}
+    if "word/styles.xml" not in z_file.namelist():
+        return tbl_style_heights
+
+    styles_root = ET.fromstring(z_file.read("word/styles.xml"))
+    for st in styles_root.findall(".//w:style", NS):
+        if st.attrib.get(f"{W_NS}type") != "table":
+            continue
+        st_id = st.attrib.get(f"{W_NS}styleId", "")
+        if not st_id:
+            continue
+        tr_h = st.find(".//w:trPr/w:trHeight", NS)
+        if tr_h is not None:
+            h_rule = tr_h.attrib.get(f"{W_NS}hRule", "atLeast")
+            val_twips = int(tr_h.attrib.get(f"{W_NS}val", "0"))
+            tbl_style_heights[st_id] = (h_rule, round(val_twips / 20.0, 1))
+
+    return tbl_style_heights
+
+
 def parse_xml_space_before(p_elem, style_sp_map, default_sp):
     """解析段落實際生效的「與前段距離」設定"""
     ppr = p_elem.find("w:pPr", NS)
@@ -196,30 +236,43 @@ def parse_xml_space_before(p_elem, style_sp_map, default_sp):
     return sp_state
 
 
-def check_tables_row_height(body_elem, required_height_pt=22.0):
+def check_tables_row_height(body_elem, tbl_style_heights, required_height_pt=22.0):
     """
-    逐一檢查文件中所有表格：
+    逐一檢查文件中所有表格（支援直接列屬性與表格樣式繼承）：
     每一列是否設定「固定行高 (w:hRule='exact')」且高度為 22pt（容許 ±0.5pt）。
     """
     errors = []
     tables = body_elem.findall(".//w:tbl", NS)
     for t_idx, tbl in enumerate(tables, start=1):
+        tbl_pr = tbl.find("w:tblPr", NS)
+        tbl_style_id = ""
+        if tbl_pr is not None:
+            ts = tbl_pr.find("w:tblStyle", NS)
+            if ts is not None:
+                tbl_style_id = ts.attrib.get(f"{W_NS}val", "")
+
+        inherited_height = tbl_style_heights.get(tbl_style_id)
+
         rows = tbl.findall("./w:tr", NS)
         bad_row_msgs = []
         for r_idx, tr in enumerate(rows, start=1):
             tr_pr = tr.find("w:trPr", NS)
             tr_height = tr_pr.find("w:trHeight", NS) if tr_pr is not None else None
-            if tr_height is None:
-                bad_row_msgs.append(f"第{r_idx}列未設定固定行高")
-            else:
+            if tr_height is not None:
                 h_rule = tr_height.attrib.get(f"{W_NS}hRule", "atLeast")
                 val_twips = int(tr_height.attrib.get(f"{W_NS}val", "0"))
                 val_pt = round(val_twips / 20.0, 1)
-                if h_rule != "exact":
-                    rule_label = "最小行高" if h_rule == "atLeast" else h_rule
-                    bad_row_msgs.append(f"第{r_idx}列設為{rule_label}{val_pt:g}pt(非固定行高)")
-                elif abs(val_pt - required_height_pt) > 0.5:
-                    bad_row_msgs.append(f"第{r_idx}列固定行高為{val_pt:g}pt(應為{required_height_pt:g}pt)")
+            elif inherited_height is not None:
+                h_rule, val_pt = inherited_height
+            else:
+                bad_row_msgs.append(f"第{r_idx}列未設定固定行高")
+                continue
+
+            if h_rule != "exact":
+                rule_label = "最小行高" if h_rule == "atLeast" else h_rule
+                bad_row_msgs.append(f"第{r_idx}列設為{rule_label}{val_pt:g}pt(非固定行高)")
+            elif abs(val_pt - required_height_pt) > 0.5:
+                bad_row_msgs.append(f"第{r_idx}列固定行高為{val_pt:g}pt(應為{required_height_pt:g}pt)")
 
         if bad_row_msgs:
             detail_preview = "、".join(bad_row_msgs[:3]) + ("..." if len(bad_row_msgs) > 3 else "")
@@ -601,7 +654,7 @@ def extract_fixed_body_paragraphs(body_elem, heading_titles):
 
 
 def get_template_margins_and_rules(template_docx):
-    """從標準答案萃取版面邊界、標題清單、目錄項目、段落縮排對照表與第3-7頁固定內文段落"""
+    """從標準答案萃取版面邊界、標題清單（含階層）、目錄項目（含階層）、段落縮排對照表與第3-7頁固定內文段落"""
     doc = docx.Document(template_docx)
     sec = doc.sections[0]
     margins = {
@@ -625,6 +678,7 @@ def get_template_margins_and_rules(template_docx):
             headings.append({
                 "text": text,
                 "style": style_name,
+                "level": parse_heading_level_from_style(style_name),
                 "alignment": p.paragraph_format.alignment,
             })
 
@@ -664,7 +718,7 @@ def check_docx_structure(
     docx_path, template_headings, template_toc_items, margins,
     template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
 ):
-    """檢查 .docx 結構、目錄、字型、縮排、階層二標題與前段距離2行、表格固定行高22pt、第3-7頁內文文字以及課程地圖18pt與14pt字級"""
+    """檢查 .docx 結構、目錄（含階層1/2/3順序）、字型、縮排、階層二標題與前段距離2行、表格固定行高22pt、第3-7頁內文文字以及課程地圖18pt與14pt字級"""
     errors = []
     has_toc_field = False
     docx_has_pmingliu = False
@@ -676,6 +730,7 @@ def check_docx_structure(
         style_ind_map, default_ind = extract_styles_indent_map(z)
         style_sz_map, default_sz_pt = extract_styles_font_size_map(z)
         style_sp_map, default_sp = extract_styles_spacing_map(z)
+        tbl_style_heights = extract_table_style_row_heights(z)
         doc_xml = ET.fromstring(z.read("word/document.xml"))
         toc_entries = extract_toc_items_from_xml(doc_xml)
         docx_outside_objects, has_footer_page_field = count_docx_outside_anchors(z, margins)
@@ -772,7 +827,7 @@ def check_docx_structure(
 
         # --- 檢查所有表格是否設定「固定行高 22pt」 ---
         table_errs = check_tables_row_height(
-            body_elem, required_height_pt=TABLE_REQUIRED_ROW_HEIGHT_PT
+            body_elem, tbl_style_heights, required_height_pt=TABLE_REQUIRED_ROW_HEIGHT_PT
         )
         errors.extend(table_errs)
 
@@ -841,11 +896,16 @@ def check_docx_structure(
             continue
         style_name = p.style.name if p.style else ""
         if style_name.startswith("Heading") or "標題" in style_name:
-            student_headings.append({"text": text, "paragraph": p})
+            student_headings.append({
+                "text": text,
+                "paragraph": p,
+                "level": parse_heading_level_from_style(style_name),
+            })
 
     used_indices = set()
     for h_rule in template_headings:
         target_title = h_rule["text"]
+        exp_h_level = h_rule.get("level")
         matched = None
         if target_title.startswith(FLEXIBLE_HEADING_PREFIX):
             for idx, sh in enumerate(student_headings):
@@ -860,23 +920,29 @@ def check_docx_structure(
                     used_indices.add(idx)
                     break
 
+        display_name = "課程地圖(自訂科系)" if target_title.startswith(FLEXIBLE_HEADING_PREFIX) else target_title
         if matched is None:
-            display_name = "課程地圖(自訂科系)" if target_title.startswith(FLEXIBLE_HEADING_PREFIX) else target_title
             errors.append((f"標題「{display_name}」未正確套用標題樣式", DEDUCT_PER_ERROR))
-        elif target_title.startswith(FLEXIBLE_HEADING_PREFIX):
-            if not has_valid_course_map_parens(matched["text"]):
+        else:
+            if exp_h_level is not None and matched["level"] is not None and matched["level"] != exp_h_level:
+                errors.append((
+                    f"標題「{matched['text']}」套用階層錯誤(目前為標題{matched['level']}，應為標題{exp_h_level})",
+                    DEDUCT_PER_ERROR
+                ))
+            if target_title.startswith(FLEXIBLE_HEADING_PREFIX) and not has_valid_course_map_parens(matched["text"]):
                 errors.append((f"標題「{matched['text']}」未依標準答案格式加上括號(應為「課程地圖(科系)」)", DEDUCT_PER_ERROR))
 
     if not toc_entries:
         errors.append(("目錄未偵測到任何章節項目", DEDUCT_PER_ERROR))
     else:
         used_toc_idx = set()
-        for exp_title, exp_page in template_toc_items:
+        for item_order, (exp_title, exp_page, exp_toc_level) in enumerate(template_toc_items, start=1):
             found_idx = None
             wrong_page_val = None
             matched_st_title = ""
+            matched_st_level = None
 
-            for idx, (st_title, st_page) in enumerate(toc_entries):
+            for idx, (st_title, st_page, st_level) in enumerate(toc_entries):
                 if idx in used_toc_idx:
                     continue
                 is_title_match = (
@@ -886,6 +952,7 @@ def check_docx_structure(
                 )
                 if is_title_match:
                     matched_st_title = st_title
+                    matched_st_level = st_level
                     if st_page == exp_page:
                         found_idx = idx
                         break
@@ -899,12 +966,17 @@ def check_docx_structure(
                 errors.append((f"目錄缺少「{display_toc_name}」(第{exp_page}頁)項目(-{DEDUCT_MISSING_TOC_ITEM}分)", DEDUCT_MISSING_TOC_ITEM))
             else:
                 used_toc_idx.add(found_idx)
+                if exp_toc_level is not None and matched_st_level is not None and matched_st_level != exp_toc_level:
+                    errors.append((
+                        f"目錄第{item_order}項「{matched_st_title}」階層錯誤(目前為階層{matched_st_level}，應為階層{exp_toc_level})",
+                        DEDUCT_PER_ERROR
+                    ))
                 if exp_title.startswith(FLEXIBLE_HEADING_PREFIX) and not has_valid_course_map_parens(matched_st_title):
                     errors.append((f"目錄「{matched_st_title}」未依標準答案格式加上括號(應為「課程地圖(科系)」)", DEDUCT_PER_ERROR))
                 if wrong_page_val is not None:
                     errors.append((f"目錄「{display_toc_name}」頁碼錯誤(顯示第{wrong_page_val}頁，應為第{exp_page}頁)", DEDUCT_PER_ERROR))
 
-        for idx, (st_title, st_page) in enumerate(toc_entries):
+        for idx, (st_title, st_page, _) in enumerate(toc_entries):
             if idx not in used_toc_idx:
                 errors.append((f"目錄多出非標準項目「{st_title}」(第{st_page}頁)", DEDUCT_PER_ERROR))
 
@@ -955,9 +1027,14 @@ def check_pdf_typography_and_layout(
         if page1_text or p1_has_outside_obj:
             errors.append(("PDF第1頁未保持空白(含文字或邊界外物件)", DEDUCT_PER_ERROR))
 
-    if "目錄" not in page2_text:
+    page2_links = doc[1].get_links()
+    has_page2_toc_title = (
+        ("目錄" in page2_text)
+        or ("錄" in page2_text and (len(page2_links) > 0 or "個人基本資料" in page2_text))
+    )
+    if not has_page2_toc_title:
         errors.append(("第2頁未偵測到「目錄」標題(目錄未從第2頁開始)", DEDUCT_PER_ERROR))
-    if len(doc[1].get_links()) == 0:
+    if len(page2_links) == 0:
         errors.append((f"PDF第2頁目錄缺乏頁內跳轉超連結(非自動目錄轉檔)(-{DEDUCT_NO_TOC_LINK}分)", DEDUCT_NO_TOC_LINK))
 
     # --- 2. 統一的邊界座標定義 ---
