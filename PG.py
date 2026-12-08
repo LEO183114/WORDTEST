@@ -808,6 +808,17 @@ def check_docx_structure(
         body_heading_levels = []
 
         for p_elem in doc_xml.findall(".//w:p", NS):
+            ppr = p_elem.find("w:pPr", NS)
+            style_id = ""
+            if ppr is not None:
+                pstyle = ppr.find("w:pStyle", NS)
+                if pstyle is not None:
+                    style_id = pstyle.attrib.get(f"{W_NS}val", "")
+            resolved_name = style_name_map.get(style_id, "")
+            is_toc_line = style_id.lower().startswith("toc") or resolved_name.startswith("toc") or any(
+                ins.text and "PAGEREF" in ins.text.upper() for ins in p_elem.findall(".//w:instrText", NS)
+            )
+
             p_texts = []
             p_forbidden_fonts = set()
 
@@ -828,8 +839,8 @@ def check_docx_structure(
                         ascii_font = rfonts.attrib.get(f"{W_NS}ascii", "").strip()
 
                 if contains_cjk(run_str):
-                    eff_font = east_asia_font if east_asia_font else default_east_asia
-                    if eff_font.lower() in FORBIDDEN_FONTS:
+                    eff_font = east_asia_font if is_toc_line else (east_asia_font if east_asia_font else default_east_asia)
+                    if eff_font and eff_font.lower() in FORBIDDEN_FONTS:
                         p_forbidden_fonts.add(eff_font)
                 else:
                     if ascii_font.lower() in FORBIDDEN_FONTS:
@@ -840,17 +851,6 @@ def check_docx_structure(
                 docx_has_pmingliu = True
                 sample = full_p_text[:12]
                 errors.append((f"段落含細明體/新細明體(「{sample}...」使用{','.join(sorted(p_forbidden_fonts))})", DEDUCT_PER_ERROR))
-
-            ppr = p_elem.find("w:pPr", NS)
-            style_id = ""
-            if ppr is not None:
-                pstyle = ppr.find("w:pStyle", NS)
-                if pstyle is not None:
-                    style_id = pstyle.attrib.get(f"{W_NS}val", "")
-            resolved_name = style_name_map.get(style_id, "")
-            is_toc_line = style_id.lower().startswith("toc") or resolved_name.startswith("toc") or any(
-                ins.text and "PAGEREF" in ins.text.upper() for ins in p_elem.findall(".//w:instrText", NS)
-            )
 
             # 收集內文標題與其大綱階層（支援 Heading 1/2/3 與「段落 → 大綱階層」）
             if (not is_toc_line) and full_p_text and (
