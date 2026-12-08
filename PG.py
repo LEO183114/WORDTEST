@@ -32,8 +32,11 @@ COURSE_MAP_REQUIRED_PT = 14.0  # 「課程地圖」後方的括號與科系文�
 # 規定「與前段距離 2 行」的階層二標題清單
 H2_SPACE_BEFORE_2LINES_TITLES = {"家庭背景", "求學歷程", "未來展望"}
 
-# 規定表格固定行高 (pt)
-TABLE_REQUIRED_ROW_HEIGHT_PT = 22.0
+# 規定目錄 10 個項目的標準階層順序（前3個階層1、接著4個階層2、2個階層3、最後1個階層2）
+EXPECTED_TOC_LEVELS = [1, 1, 1, 2, 2, 2, 2, 3, 3, 2]
+
+# 規定「比賽經歷」表格內段落固定行高 (pt)
+TABLE_REQUIRED_LINE_HEIGHT_PT = 22.0
 
 # 常見全形標點符號（用來驗證標點與文字是否佔相同寬度）
 FULLWIDTH_PUNCTUATIONS = set("，。、；：？！「」『』（）《》〈〉—…．")
@@ -79,23 +82,71 @@ def normalize_body_text(text):
     return cleaned
 
 
-def parse_toc_level_from_style(style_id):
-    """從段落樣式 ID 判斷目錄階層（例如 TOC1 -> 1, TOC2 -> 2, TOC3 -> 3），無法辨識回傳 None"""
-    m = re.match(r"^toc\s*(\d+)$", style_id.strip(), re.IGNORECASE)
-    if m:
-        return int(m.group(1))
+def extract_style_name_map(z_file):
+    """從 styles.xml 建立 styleId -> 樣式標準名稱（小寫，例如 'toc 1', 'toc 2', 'toc 3', 'heading 1'）對照表"""
+    style_name_map = {}
+    style_outline_map = {}
+    if "word/styles.xml" not in z_file.namelist():
+        return style_name_map, style_outline_map
+
+    styles_root = ET.fromstring(z_file.read("word/styles.xml"))
+    for st in styles_root.findall(".//w:style", NS):
+        st_id = st.attrib.get(f"{W_NS}styleId", "")
+        if not st_id:
+            continue
+        name_el = st.find("w:name", NS)
+        if name_el is not None and f"{W_NS}val" in name_el.attrib:
+            style_name_map[st_id] = name_el.attrib[f"{W_NS}val"].strip().lower()
+        out_el = st.find(".//w:pPr/w:outlineLvl", NS)
+        if out_el is not None and f"{W_NS}val" in out_el.attrib:
+            val = int(out_el.attrib[f"{W_NS}val"])
+            if 0 <= val <= 8:
+                style_outline_map[st_id] = val + 1
+    return style_name_map, style_outline_map
+
+
+def parse_toc_level_from_style(style_id, style_name_map=None):
+    """從段落樣式 ID 或 styles.xml 樣式名稱判斷目錄階層（1, 2, 3...）"""
+    candidates = [style_id.strip()]
+    if style_name_map and style_id in style_name_map:
+        candidates.append(style_name_map[style_id])
+
+    for cand in candidates:
+        m = re.match(r"^toc\s*(\d+)$", cand, re.IGNORECASE)
+        if m:
+            return int(m.group(1))
     return None
 
 
-def parse_heading_level_from_style(style_name_or_id):
-    """從標題樣式名稱或 ID 判斷標題階層（例如 Heading 1 / 標題 1 -> 1），無法辨識回傳 None"""
-    m = re.search(r"(?:heading|標題)\s*(\d+)", style_name_or_id.strip(), re.IGNORECASE)
-    if m:
-        return int(m.group(1))
+def parse_heading_level_from_p_elem(p_elem, style_name_map=None, style_outline_map=None):
+    """從段落 XML 直接讀取大綱階層（<w:outlineLvl> 或 Heading 1/2/3 樣式）"""
+    ppr = p_elem.find("w:pPr", NS)
+    style_id = ""
+    if ppr is not None:
+        out_el = ppr.find("w:outlineLvl", NS)
+        if out_el is not None and f"{W_NS}val" in out_el.attrib:
+            val = int(out_el.attrib[f"{W_NS}val"])
+            if 0 <= val <= 8:
+                return val + 1
+        pstyle = ppr.find("w:pStyle", NS)
+        if pstyle is not None:
+            style_id = pstyle.attrib.get(f"{W_NS}val", "")
+
+    if style_outline_map and style_id in style_outline_map:
+        return style_outline_map[style_id]
+
+    candidates = [style_id]
+    if style_name_map and style_id in style_name_map:
+        candidates.append(style_name_map[style_id])
+
+    for cand in candidates:
+        m = re.search(r"(?:heading|標題)\s*(\d+)", cand.strip(), re.IGNORECASE)
+        if m:
+            return int(m.group(1))
     return None
 
 
-def extract_toc_items_from_xml(doc_xml):
+def extract_toc_items_from_xml(doc_xml, style_name_map=None):
     """
     直接從底層 XML 萃取自動目錄項目（支援包在 <w:sdt> 內容控制項內的目錄），
     回傳 [(標題文字, 頁碼, 目錄階層toc_level), ...]，
@@ -114,7 +165,8 @@ def extract_toc_items_from_xml(doc_xml):
         if not p_text or p_text == "目錄":
             continue
 
-        is_toc_style = style_id.lower().startswith("toc")
+        resolved_name = style_name_map.get(style_id, "") if style_name_map else ""
+        is_toc_style = style_id.lower().startswith("toc") or resolved_name.startswith("toc")
         has_pageref = any(
             instr.text and "PAGEREF" in instr.text.upper()
             for instr in p_elem.findall(".//w:instrText", NS)
@@ -129,7 +181,7 @@ def extract_toc_items_from_xml(doc_xml):
             if m:
                 title_part = m.group(1).strip()
                 page_num = int(m.group(2))
-                toc_level = parse_toc_level_from_style(style_id)
+                toc_level = parse_toc_level_from_style(style_id, style_name_map)
                 if title_part and contains_cjk(title_part) and 1 <= page_num <= 20:
                     toc_items.append((title_part, page_num, toc_level))
     return toc_items
@@ -157,8 +209,8 @@ def extract_styles_font_size_map(z_file):
 
 
 def extract_styles_spacing_map(z_file):
-    """從 styles.xml 讀取各樣式與預設段落的「與前段距離 (beforeLines / before)」設定"""
-    default_sp = {"before_lines": 0, "before_pt": 0.0}
+    """從 styles.xml 讀取各樣式與預設段落的「與前段距離 (beforeLines / before)」與「行距 (lineRule / line)」設定"""
+    default_sp = {"before_lines": 0, "before_pt": 0.0, "line_rule": "auto", "line_pt": 0.0}
     style_sp_map = {}
     if "word/styles.xml" not in z_file.namelist():
         return style_sp_map, default_sp
@@ -170,6 +222,10 @@ def extract_styles_spacing_map(z_file):
             default_sp["before_lines"] = int(def_sp.attrib[f"{W_NS}beforeLines"])
         if f"{W_NS}before" in def_sp.attrib:
             default_sp["before_pt"] = round(int(def_sp.attrib[f"{W_NS}before"]) / 20.0, 1)
+        if f"{W_NS}lineRule" in def_sp.attrib:
+            default_sp["line_rule"] = def_sp.attrib[f"{W_NS}lineRule"]
+        if f"{W_NS}line" in def_sp.attrib:
+            default_sp["line_pt"] = round(int(def_sp.attrib[f"{W_NS}line"]) / 20.0, 1)
 
     for st in styles_root.findall(".//w:style", NS):
         st_id = st.attrib.get(f"{W_NS}styleId", "")
@@ -182,44 +238,18 @@ def extract_styles_spacing_map(z_file):
             elif f"{W_NS}before" in sp.attrib:
                 st_dict["before_pt"] = round(int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
                 st_dict["before_lines"] = 0
+            if f"{W_NS}lineRule" in sp.attrib:
+                st_dict["line_rule"] = sp.attrib[f"{W_NS}lineRule"]
+            if f"{W_NS}line" in sp.attrib:
+                st_dict["line_pt"] = round(int(sp.attrib[f"{W_NS}line"]) / 20.0, 1)
             if st_dict:
                 style_sp_map[st_id] = st_dict
 
     return style_sp_map, default_sp
 
 
-def extract_table_style_row_heights(z_file):
-    """
-    從 styles.xml 讀取表格樣式（<w:style w:type="table">）定義的列高規則，
-    包含最外層 <w:trPr>、條件格式 <w:tblStylePr>（wholeTable/band1Horz等）以及預設表格樣式。
-    """
-    tbl_style_heights = {}
-    default_tbl_height = None
-    if "word/styles.xml" not in z_file.namelist():
-        return tbl_style_heights, default_tbl_height
-
-    styles_root = ET.fromstring(z_file.read("word/styles.xml"))
-    for st in styles_root.findall(".//w:style", NS):
-        if st.attrib.get(f"{W_NS}type") != "table":
-            continue
-        st_id = st.attrib.get(f"{W_NS}styleId", "")
-        is_default = st.attrib.get(f"{W_NS}default") == "1"
-
-        tr_h = st.find(".//w:trPr/w:trHeight", NS)
-        if tr_h is not None:
-            h_rule = tr_h.attrib.get(f"{W_NS}hRule", "atLeast")
-            val_twips = int(tr_h.attrib.get(f"{W_NS}val", "0"))
-            parsed = (h_rule, round(val_twips / 20.0, 1))
-            if st_id:
-                tbl_style_heights[st_id] = parsed
-            if is_default:
-                default_tbl_height = parsed
-
-    return tbl_style_heights, default_tbl_height
-
-
-def parse_xml_space_before(p_elem, style_sp_map, default_sp):
-    """解析段落實際生效的「與前段距離」設定"""
+def parse_xml_spacing(p_elem, style_sp_map, default_sp):
+    """解析段落實際生效的「與前段距離」與「段落行距（固定行高/單行間距等）」設定"""
     ppr = p_elem.find("w:pPr", NS)
     style_id = "Normal"
     if ppr is not None:
@@ -240,61 +270,66 @@ def parse_xml_space_before(p_elem, style_sp_map, default_sp):
             elif f"{W_NS}before" in sp.attrib:
                 sp_state["before_pt"] = round(int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
                 sp_state["before_lines"] = 0
+            if f"{W_NS}lineRule" in sp.attrib:
+                sp_state["line_rule"] = sp.attrib[f"{W_NS}lineRule"]
+            if f"{W_NS}line" in sp.attrib:
+                sp_state["line_pt"] = round(int(sp.attrib[f"{W_NS}line"]) / 20.0, 1)
 
     return sp_state
 
 
-def check_tables_row_height(body_elem, tbl_style_heights, default_tbl_height, required_height_pt=22.0):
+def check_tables_paragraph_fixed_height(body_elem, style_sp_map, default_sp, required_height_pt=22.0):
     """
-    逐一檢查文件中所有「資料型表格」（自動排除純粹用來排版的外層單格隱形框架）：
-    每一列是否設定「固定行高 (w:hRule='exact')」且高度為 22pt（容許 ±0.5pt）。
+    全份文件僅「比賽經歷」應為表格（個人基本資料必須使用段落定位點+Tab鍵對齊，不可使用表格）：
+    1. 若偵測到「個人基本資料」使用表格製作，直接扣 5 分。
+    2. 針對「比賽經歷」表格，檢查儲存格內每個段落的「段落 → 行距」是否設定為「固定行高 22pt」(w:lineRule='exact' 且 line=22pt)。
     """
     errors = []
     tables = body_elem.findall(".//w:tbl", NS)
-    data_table_idx = 0
 
     for tbl in tables:
-        rows = tbl.findall("./w:tr", NS)
-        # 若為單列單欄（1x1）且內部又包著其他表格，判定為外層排版框架，直接跳過
-        if len(rows) == 1 and len(rows[0].findall("./w:tc", NS)) == 1 and tbl.find(".//w:tbl", NS) is not None:
-            continue
+        tbl_text = "".join(t.text for t in tbl.findall(".//w:t", NS) if t.text)
 
-        data_table_idx += 1
-        tbl_pr = tbl.find("w:tblPr", NS)
-        tbl_style_id = ""
-        if tbl_pr is not None:
-            ts = tbl_pr.find("w:tblStyle", NS)
-            if ts is not None:
-                tbl_style_id = ts.attrib.get(f"{W_NS}val", "")
-
-        inherited_height = tbl_style_heights.get(tbl_style_id, default_tbl_height)
-
-        bad_row_msgs = []
-        for r_idx, tr in enumerate(rows, start=1):
-            tr_pr = tr.find("w:trPr", NS)
-            tr_height = tr_pr.find("w:trHeight", NS) if tr_pr is not None else None
-            if tr_height is not None:
-                h_rule = tr_height.attrib.get(f"{W_NS}hRule", "atLeast")
-                val_twips = int(tr_height.attrib.get(f"{W_NS}val", "0"))
-                val_pt = round(val_twips / 20.0, 1)
-            elif inherited_height is not None:
-                h_rule, val_pt = inherited_height
-            else:
-                bad_row_msgs.append(f"第{r_idx}列未設定固定行高")
-                continue
-
-            if h_rule != "exact":
-                rule_label = "最小行高" if h_rule == "atLeast" else h_rule
-                bad_row_msgs.append(f"第{r_idx}列設為{rule_label}{val_pt:g}pt(非固定行高)")
-            elif abs(val_pt - required_height_pt) > 0.5:
-                bad_row_msgs.append(f"第{r_idx}列固定行高為{val_pt:g}pt(應為{required_height_pt:g}pt)")
-
-        if bad_row_msgs:
-            detail_preview = "、".join(bad_row_msgs[:3]) + ("..." if len(bad_row_msgs) > 3 else "")
+        # 若學生在「個人基本資料」區段偷用表格（規定應用定位點+Tab），直接扣分
+        if "姓名" in tbl_text or "出生日期" in tbl_text or "聯絡電話" in tbl_text:
             errors.append((
-                f"第{data_table_idx}個表格未設定固定行高{required_height_pt:g}pt({detail_preview})",
+                "「個人基本資料」應使用段落定位點加Tab鍵對齊，不可使用表格排版",
                 DEDUCT_PER_ERROR
             ))
+            continue
+
+        # 針對「比賽經歷」表格檢查儲存格內的「段落行距：固定行高 22pt」
+        if "項目" in tbl_text and "成績" in tbl_text:
+            rows = tbl.findall("./w:tr", NS)
+            bad_row_msgs = []
+            for r_idx, tr in enumerate(rows, start=1):
+                row_paras = tr.findall(".//w:tc/w:p", NS)
+                if not row_paras:
+                    bad_row_msgs.append(f"第{r_idx}列無段落")
+                    continue
+
+                row_err = None
+                for p_elem in row_paras:
+                    sp = parse_xml_spacing(p_elem, style_sp_map, default_sp)
+                    l_rule = sp.get("line_rule", "auto")
+                    l_pt = sp.get("line_pt", 0.0)
+                    if l_rule != "exact":
+                        rule_map = {"auto": "單行/倍數行距", "atLeast": f"最小行高{l_pt:g}pt"}
+                        row_err = f"第{r_idx}列設為{rule_map.get(l_rule, l_rule)}(非固定行高)"
+                        break
+                    elif abs(l_pt - required_height_pt) > 0.5:
+                        row_err = f"第{r_idx}列段落固定行高為{l_pt:g}pt(應為{required_height_pt:g}pt)"
+                        break
+
+                if row_err:
+                    bad_row_msgs.append(row_err)
+
+            if bad_row_msgs:
+                detail_preview = "、".join(bad_row_msgs[:3]) + ("..." if len(bad_row_msgs) > 3 else "")
+                errors.append((
+                    f"「比賽經歷」表格段落未設定固定行高{required_height_pt:g}pt({detail_preview})",
+                    DEDUCT_PER_ERROR
+                ))
 
     return errors
 
@@ -622,7 +657,7 @@ def is_same_indent(ind1, ind2, ignore_first=False, allow_left_align=False):
     )
 
 
-def is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+def is_toc_or_heading_xml(p_elem, p_text, heading_titles, style_name_map=None):
     """判斷 XML 段落是否為目錄或章節標題"""
     if p_text == "目錄":
         return True
@@ -632,18 +667,19 @@ def is_toc_or_heading_xml(p_elem, p_text, heading_titles):
         pstyle = ppr.find("w:pStyle", NS)
         if pstyle is not None:
             style_id = pstyle.attrib.get(f"{W_NS}val", "")
+    resolved_name = style_name_map.get(style_id, "") if style_name_map else ""
     has_pageref = any(
         instr.text and "PAGEREF" in instr.text.upper()
         for instr in p_elem.findall(".//w:instrText", NS)
     )
-    if style_id.lower().startswith("toc") or has_pageref:
+    if style_id.lower().startswith("toc") or resolved_name.startswith("toc") or has_pageref:
         return True
-    if (p_text in heading_titles) or p_text.startswith(FLEXIBLE_HEADING_PREFIX) or style_id.lower().startswith("heading"):
+    if (p_text in heading_titles) or p_text.startswith(FLEXIBLE_HEADING_PREFIX) or style_id.lower().startswith("heading") or resolved_name.startswith("heading"):
         return True
     return False
 
 
-def extract_fixed_body_paragraphs(body_elem, heading_titles):
+def extract_fixed_body_paragraphs(body_elem, heading_titles, style_name_map=None):
     """
     萃取 Word 第 3～7 頁（從「個人自傳」標題之後、直到「課程地圖」標題之前）的所有內文段落，
     回傳 [(原始段落文字, 標準化後文字), ...]
@@ -662,7 +698,7 @@ def extract_fixed_body_paragraphs(body_elem, heading_titles):
             break
 
         if in_fixed_zone:
-            if is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+            if is_toc_or_heading_xml(p_elem, p_text, heading_titles, style_name_map):
                 continue
             fixed_paras.append((p_text, normalize_body_text(p_text)))
     return fixed_paras
@@ -693,7 +729,6 @@ def get_template_margins_and_rules(template_docx):
             headings.append({
                 "text": text,
                 "style": style_name,
-                "level": parse_heading_level_from_style(style_name),
                 "alignment": p.paragraph_format.alignment,
             })
 
@@ -710,16 +745,17 @@ def get_template_margins_and_rules(template_docx):
     }
 
     with zipfile.ZipFile(template_docx, "r") as z:
+        style_name_map, _ = extract_style_name_map(z)
         style_ind_map, default_ind = extract_styles_indent_map(z)
         doc_xml = ET.fromstring(z.read("word/document.xml"))
-        template_toc_items = extract_toc_items_from_xml(doc_xml)
+        template_toc_items = extract_toc_items_from_xml(doc_xml, style_name_map)
 
         body_elem = doc_xml.find("w:body", NS)
-        template_fixed_paras = extract_fixed_body_paragraphs(body_elem, heading_titles)
+        template_fixed_paras = extract_fixed_body_paragraphs(body_elem, heading_titles, style_name_map)
 
         for p_elem in body_elem.findall(".//w:p", NS):
             p_text = "".join(t.text for t in p_elem.findall(".//w:t", NS) if t.text).strip()
-            if not p_text or is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+            if not p_text or is_toc_or_heading_xml(p_elem, p_text, heading_titles, style_name_map):
                 continue
             ind_info = parse_xml_indent(p_elem, style_ind_map, default_ind)
             template_para_indents[p_text[:8]] = ind_info
@@ -733,7 +769,7 @@ def check_docx_structure(
     docx_path, template_headings, template_toc_items, margins,
     template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
 ):
-    """檢查 .docx 結構、目錄（含階層1/2/3順序）、字型、縮排、階層二標題與前段距離2行、表格固定行高22pt、第3-7頁內文文字以及課程地圖18pt與14pt字級"""
+    """檢查 .docx 結構、目錄（含階層1/2/3順序）、字型、縮排、階層二標題與前段距離2行、「比賽經歷」表格段落固定行高22pt、第3-7頁內文文字以及課程地圖18pt與14pt字級"""
     errors = []
     has_toc_field = False
     docx_has_pmingliu = False
@@ -742,12 +778,12 @@ def check_docx_structure(
     heading_titles = {h["text"] for h in template_headings if not h["text"].startswith(FLEXIBLE_HEADING_PREFIX)}
 
     with zipfile.ZipFile(docx_path, "r") as z:
+        style_name_map, style_outline_map = extract_style_name_map(z)
         style_ind_map, default_ind = extract_styles_indent_map(z)
         style_sz_map, default_sz_pt = extract_styles_font_size_map(z)
         style_sp_map, default_sp = extract_styles_spacing_map(z)
-        tbl_style_heights, default_tbl_height = extract_table_style_row_heights(z)
         doc_xml = ET.fromstring(z.read("word/document.xml"))
-        toc_entries = extract_toc_items_from_xml(doc_xml)
+        toc_entries = extract_toc_items_from_xml(doc_xml, style_name_map)
         docx_outside_objects, has_footer_page_field = count_docx_outside_anchors(z, margins)
 
         default_east_asia = "新細明體"
@@ -769,6 +805,7 @@ def check_docx_structure(
         checked_toc_course_map_sz = False
         checked_heading_course_map_sz = False
         checked_h2_spacing_titles = set()
+        body_heading_levels = []
 
         for p_elem in doc_xml.findall(".//w:p", NS):
             p_texts = []
@@ -810,14 +847,22 @@ def check_docx_structure(
                 pstyle = ppr.find("w:pStyle", NS)
                 if pstyle is not None:
                     style_id = pstyle.attrib.get(f"{W_NS}val", "")
-            is_toc_line = style_id.lower().startswith("toc") or any(
+            resolved_name = style_name_map.get(style_id, "")
+            is_toc_line = style_id.lower().startswith("toc") or resolved_name.startswith("toc") or any(
                 ins.text and "PAGEREF" in ins.text.upper() for ins in p_elem.findall(".//w:instrText", NS)
             )
+
+            # 收集內文標題與其大綱階層（支援 Heading 1/2/3 與「段落 → 大綱階層」）
+            if (not is_toc_line) and full_p_text and (
+                full_p_text in heading_titles or full_p_text.startswith(FLEXIBLE_HEADING_PREFIX)
+            ):
+                h_lvl = parse_heading_level_from_p_elem(p_elem, style_name_map, style_outline_map)
+                body_heading_levels.append((full_p_text, h_lvl))
 
             # 檢查三個階層二標題（家庭背景、求學歷程、未來展望）是否設定「與前段距離 2 行」
             if (not is_toc_line) and (full_p_text in H2_SPACE_BEFORE_2LINES_TITLES) and (full_p_text not in checked_h2_spacing_titles):
                 checked_h2_spacing_titles.add(full_p_text)
-                sp_state = parse_xml_space_before(p_elem, style_sp_map, default_sp)
+                sp_state = parse_xml_spacing(p_elem, style_sp_map, default_sp)
                 sp_ok, sp_desc = check_space_before_two_lines(sp_state)
                 if not sp_ok:
                     errors.append((f"階層二標題「{full_p_text}」需設定與前段距離2行(目前為{sp_desc})", DEDUCT_PER_ERROR))
@@ -840,9 +885,9 @@ def check_docx_structure(
 
         body_elem = doc_xml.find("w:body", NS)
 
-        # --- 檢查所有表格是否設定「固定行高 22pt」 ---
-        table_errs = check_tables_row_height(
-            body_elem, tbl_style_heights, default_tbl_height, required_height_pt=TABLE_REQUIRED_ROW_HEIGHT_PT
+        # --- 檢查「比賽經歷」表格段落是否設定「固定行高 22pt」，並檢查「個人基本資料」是否誤用表格 ---
+        table_errs = check_tables_paragraph_fixed_height(
+            body_elem, style_sp_map, default_sp, required_height_pt=TABLE_REQUIRED_LINE_HEIGHT_PT
         )
         errors.extend(table_errs)
 
@@ -858,7 +903,7 @@ def check_docx_structure(
             elif p_text == "個人自傳":
                 in_profile_section = False
 
-            if is_toc_or_heading_xml(p_elem, p_text, heading_titles):
+            if is_toc_or_heading_xml(p_elem, p_text, heading_titles, style_name_map):
                 continue
 
             student_ind = parse_xml_indent(p_elem, style_ind_map, default_ind)
@@ -878,7 +923,7 @@ def check_docx_structure(
                 ))
 
         # --- 逐段比對 Word 第 3～7 頁內文文字是否遭修改（僅允許「曾怡璇」改名） ---
-        student_fixed_paras = extract_fixed_body_paragraphs(body_elem, heading_titles)
+        student_fixed_paras = extract_fixed_body_paragraphs(body_elem, heading_titles, style_name_map)
         student_norm_set = {norm_txt for _, norm_txt in student_fixed_paras}
 
         for idx, (orig_txt, expected_norm) in enumerate(template_fixed_paras, start=1):
@@ -904,54 +949,38 @@ def check_docx_structure(
         ):
             errors.append((f"第{s_idx}節版面邊界設定與標準答案不符", DEDUCT_PER_ERROR))
 
-    student_headings = []
-    for p in doc.paragraphs:
-        text = p.text.strip()
-        if not text:
-            continue
-        style_name = p.style.name if p.style else ""
-        if style_name.startswith("Heading") or "標題" in style_name:
-            student_headings.append({
-                "text": text,
-                "paragraph": p,
-                "level": parse_heading_level_from_style(style_name),
-            })
-
     used_indices = set()
-    for h_rule in template_headings:
+    matched_heading_levels = {}
+    for h_idx, h_rule in enumerate(template_headings):
         target_title = h_rule["text"]
-        exp_h_level = h_rule.get("level")
         matched = None
         if target_title.startswith(FLEXIBLE_HEADING_PREFIX):
-            for idx, sh in enumerate(student_headings):
-                if idx not in used_indices and sh["text"].startswith(FLEXIBLE_HEADING_PREFIX) and len(sh["text"]) > len(FLEXIBLE_HEADING_PREFIX):
-                    matched = sh
+            for idx, (sh_text, sh_lvl) in enumerate(body_heading_levels):
+                if idx not in used_indices and sh_text.startswith(FLEXIBLE_HEADING_PREFIX) and len(sh_text) > len(FLEXIBLE_HEADING_PREFIX):
+                    matched = (sh_text, sh_lvl)
                     used_indices.add(idx)
                     break
         else:
-            for idx, sh in enumerate(student_headings):
-                if idx not in used_indices and sh["text"] == target_title:
-                    matched = sh
+            for idx, (sh_text, sh_lvl) in enumerate(body_heading_levels):
+                if idx not in used_indices and sh_text == target_title:
+                    matched = (sh_text, sh_lvl)
                     used_indices.add(idx)
                     break
 
         display_name = "課程地圖(自訂科系)" if target_title.startswith(FLEXIBLE_HEADING_PREFIX) else target_title
-        if matched is None:
-            errors.append((f"標題「{display_name}」未正確套用標題樣式", DEDUCT_PER_ERROR))
+        if matched is None or matched[1] is None:
+            errors.append((f"標題「{display_name}」未正確套用標題樣式或大綱階層", DEDUCT_PER_ERROR))
         else:
-            if exp_h_level is not None and matched["level"] is not None and matched["level"] != exp_h_level:
-                errors.append((
-                    f"標題「{matched['text']}」套用階層錯誤(目前為標題{matched['level']}，應為標題{exp_h_level})",
-                    DEDUCT_PER_ERROR
-                ))
-            if target_title.startswith(FLEXIBLE_HEADING_PREFIX) and not has_valid_course_map_parens(matched["text"]):
-                errors.append((f"標題「{matched['text']}」未依標準答案格式加上括號(應為「課程地圖(科系)」)", DEDUCT_PER_ERROR))
+            matched_heading_levels[h_idx] = matched[1]
+            if target_title.startswith(FLEXIBLE_HEADING_PREFIX) and not has_valid_course_map_parens(matched[0]):
+                errors.append((f"標題「{matched[0]}」未依標準答案格式加上括號(應為「課程地圖(科系)」)", DEDUCT_PER_ERROR))
 
     if not toc_entries:
         errors.append(("目錄未偵測到任何章節項目", DEDUCT_PER_ERROR))
     else:
         used_toc_idx = set()
-        for item_order, (exp_title, exp_page, exp_toc_level) in enumerate(template_toc_items, start=1):
+        for item_order, (exp_title, exp_page, tpl_toc_level) in enumerate(template_toc_items, start=1):
+            exp_toc_level = EXPECTED_TOC_LEVELS[item_order - 1] if (item_order - 1) < len(EXPECTED_TOC_LEVELS) else tpl_toc_level
             found_idx = None
             wrong_page_val = None
             matched_st_title = ""
@@ -981,9 +1010,11 @@ def check_docx_structure(
                 errors.append((f"目錄缺少「{display_toc_name}」(第{exp_page}頁)項目(-{DEDUCT_MISSING_TOC_ITEM}分)", DEDUCT_MISSING_TOC_ITEM))
             else:
                 used_toc_idx.add(found_idx)
-                if exp_toc_level is not None and matched_st_level is not None and matched_st_level != exp_toc_level:
+                # 若 TOC 樣式未帶出階層編號，則以對應內文標題的大綱階層作為該目錄項目的實際階層
+                actual_level = matched_st_level if matched_st_level is not None else matched_heading_levels.get(item_order - 1)
+                if exp_toc_level is not None and actual_level is not None and actual_level != exp_toc_level:
                     errors.append((
-                        f"目錄第{item_order}項「{matched_st_title}」階層錯誤(目前為階層{matched_st_level}，應為階層{exp_toc_level})",
+                        f"目錄第{item_order}項「{matched_st_title}」階層錯誤(目前為階層{actual_level}，應為階層{exp_toc_level})",
                         DEDUCT_PER_ERROR
                     ))
                 if exp_title.startswith(FLEXIBLE_HEADING_PREFIX) and not has_valid_course_map_parens(matched_st_title):
@@ -1046,6 +1077,7 @@ def check_pdf_typography_and_layout(
     has_page2_toc_title = (
         ("目錄" in page2_text)
         or ("錄" in page2_text and (len(page2_links) > 0 or "個人基本資料" in page2_text))
+        or (len(page2_links) > 0 and ("個人基本資料" in page2_text or "個人自傳" in page2_text))
     )
     if not has_page2_toc_title:
         errors.append(("第2頁未偵測到「目錄」標題(目錄未從第2頁開始)", DEDUCT_PER_ERROR))
