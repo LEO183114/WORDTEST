@@ -189,25 +189,33 @@ def extract_styles_spacing_map(z_file):
 
 
 def extract_table_style_row_heights(z_file):
-    """從 styles.xml 讀取表格樣式（<w:style w:type="table">）定義的預設列高規則"""
+    """
+    從 styles.xml 讀取表格樣式（<w:style w:type="table">）定義的列高規則，
+    包含最外層 <w:trPr>、條件格式 <w:tblStylePr>（wholeTable/band1Horz等）以及預設表格樣式。
+    """
     tbl_style_heights = {}
+    default_tbl_height = None
     if "word/styles.xml" not in z_file.namelist():
-        return tbl_style_heights
+        return tbl_style_heights, default_tbl_height
 
     styles_root = ET.fromstring(z_file.read("word/styles.xml"))
     for st in styles_root.findall(".//w:style", NS):
         if st.attrib.get(f"{W_NS}type") != "table":
             continue
         st_id = st.attrib.get(f"{W_NS}styleId", "")
-        if not st_id:
-            continue
+        is_default = st.attrib.get(f"{W_NS}default") == "1"
+
         tr_h = st.find(".//w:trPr/w:trHeight", NS)
         if tr_h is not None:
             h_rule = tr_h.attrib.get(f"{W_NS}hRule", "atLeast")
             val_twips = int(tr_h.attrib.get(f"{W_NS}val", "0"))
-            tbl_style_heights[st_id] = (h_rule, round(val_twips / 20.0, 1))
+            parsed = (h_rule, round(val_twips / 20.0, 1))
+            if st_id:
+                tbl_style_heights[st_id] = parsed
+            if is_default:
+                default_tbl_height = parsed
 
-    return tbl_style_heights
+    return tbl_style_heights, default_tbl_height
 
 
 def parse_xml_space_before(p_elem, style_sp_map, default_sp):
@@ -236,14 +244,22 @@ def parse_xml_space_before(p_elem, style_sp_map, default_sp):
     return sp_state
 
 
-def check_tables_row_height(body_elem, tbl_style_heights, required_height_pt=22.0):
+def check_tables_row_height(body_elem, tbl_style_heights, default_tbl_height, required_height_pt=22.0):
     """
-    逐一檢查文件中所有表格（支援直接列屬性與表格樣式繼承）：
+    逐一檢查文件中所有「資料型表格」（自動排除純粹用來排版的外層單格隱形框架）：
     每一列是否設定「固定行高 (w:hRule='exact')」且高度為 22pt（容許 ±0.5pt）。
     """
     errors = []
     tables = body_elem.findall(".//w:tbl", NS)
-    for t_idx, tbl in enumerate(tables, start=1):
+    data_table_idx = 0
+
+    for tbl in tables:
+        rows = tbl.findall("./w:tr", NS)
+        # 若為單列單欄（1x1）且內部又包著其他表格，判定為外層排版框架，直接跳過
+        if len(rows) == 1 and len(rows[0].findall("./w:tc", NS)) == 1 and tbl.find(".//w:tbl", NS) is not None:
+            continue
+
+        data_table_idx += 1
         tbl_pr = tbl.find("w:tblPr", NS)
         tbl_style_id = ""
         if tbl_pr is not None:
@@ -251,9 +267,8 @@ def check_tables_row_height(body_elem, tbl_style_heights, required_height_pt=22.
             if ts is not None:
                 tbl_style_id = ts.attrib.get(f"{W_NS}val", "")
 
-        inherited_height = tbl_style_heights.get(tbl_style_id)
+        inherited_height = tbl_style_heights.get(tbl_style_id, default_tbl_height)
 
-        rows = tbl.findall("./w:tr", NS)
         bad_row_msgs = []
         for r_idx, tr in enumerate(rows, start=1):
             tr_pr = tr.find("w:trPr", NS)
@@ -277,7 +292,7 @@ def check_tables_row_height(body_elem, tbl_style_heights, required_height_pt=22.
         if bad_row_msgs:
             detail_preview = "、".join(bad_row_msgs[:3]) + ("..." if len(bad_row_msgs) > 3 else "")
             errors.append((
-                f"第{t_idx}個表格未設定固定行高{required_height_pt:g}pt({detail_preview})",
+                f"第{data_table_idx}個表格未設定固定行高{required_height_pt:g}pt({detail_preview})",
                 DEDUCT_PER_ERROR
             ))
 
@@ -730,7 +745,7 @@ def check_docx_structure(
         style_ind_map, default_ind = extract_styles_indent_map(z)
         style_sz_map, default_sz_pt = extract_styles_font_size_map(z)
         style_sp_map, default_sp = extract_styles_spacing_map(z)
-        tbl_style_heights = extract_table_style_row_heights(z)
+        tbl_style_heights, default_tbl_height = extract_table_style_row_heights(z)
         doc_xml = ET.fromstring(z.read("word/document.xml"))
         toc_entries = extract_toc_items_from_xml(doc_xml)
         docx_outside_objects, has_footer_page_field = count_docx_outside_anchors(z, margins)
@@ -827,7 +842,7 @@ def check_docx_structure(
 
         # --- 檢查所有表格是否設定「固定行高 22pt」 ---
         table_errs = check_tables_row_height(
-            body_elem, tbl_style_heights, required_height_pt=TABLE_REQUIRED_ROW_HEIGHT_PT
+            body_elem, tbl_style_heights, default_tbl_height, required_height_pt=TABLE_REQUIRED_ROW_HEIGHT_PT
         )
         errors.extend(table_errs)
 
@@ -1089,8 +1104,6 @@ def check_pdf_typography_and_layout(
                 vector_rects.append(r)
 
         # --- 第一步（僅針對內文頁 PDF 第 3 頁起）： ---
-        # (A) 嚴格檢查「頁首是否多出頁碼」（每頁扣 5 分）
-        # (B) 檢查「右下角頁碼底圖內是否疊有頁碼文字方塊」（相容藝術字型如 Chiller 將 2 辨識成 Z、5 辨識成 S）
         badge_text_rects = []
         badge_base_img_indices = set()
 
@@ -1099,7 +1112,6 @@ def check_pdf_typography_and_layout(
             header_zone_bottom = m_top + 15.0
             footer_zone_top = margins["page_h"] * 0.65
 
-            # (A) 檢查頁首是否誤放頁碼數字
             header_page_num_tokens = []
             for s_bbox, s_txt in span_items:
                 if is_page_number_token(s_txt) and s_bbox.y1 <= header_zone_bottom:
@@ -1110,7 +1122,6 @@ def check_pdf_typography_and_layout(
                     DEDUCT_PER_ERROR
                 ))
 
-            # (B) 找出位於頁面下半部邊界外（或靠近右下角）的候選頁碼底圖
             candidate_badge_imgs = []
             for idx, img_r in enumerate(image_rects):
                 img_cx = (img_r.x0 + img_r.x1) / 2
