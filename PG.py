@@ -29,8 +29,11 @@ FLEXIBLE_HEADING_PREFIX = "課程地圖"
 COURSE_MAP_TITLE_PT = 18.0     # 「課程地圖」四個字須與其他次標題（求學歷程、比賽經歷等）相同為 18pt
 COURSE_MAP_REQUIRED_PT = 14.0  # 「課程地圖」後方的括號與科系文字須為 14pt
 
-# 規定「與前段距離 2 行」的階層二標題清單
-H2_SPACE_BEFORE_2LINES_TITLES = {"家庭背景", "求學歷程", "未來展望"}
+# 規定「與前段距離 2 行」的階層二標題清單（共 5 個：家庭背景、求學歷程、比賽經歷、未來展望、課程地圖(...)）
+H2_SPACE_BEFORE_2LINES_TITLES = {"家庭背景", "求學歷程", "比賽經歷", "未來展望"}
+
+# 固定位於每頁第一行的階層二標題（未設 2 行時列出提示但不扣分）
+DEFAULT_FIRST_LINE_H2_TITLES = {"比賽經歷", FLEXIBLE_HEADING_PREFIX}
 
 # 規定目錄 10 個項目的標準階層順序（前3個階層1、接著4個階層2、2個階層3、最後1個階層2）
 EXPECTED_TOC_LEVELS = [1, 1, 1, 2, 2, 2, 2, 3, 3, 2]
@@ -50,6 +53,16 @@ NS = {
 W_NS = f"{{{NS['w']}}}"
 WP_NS = f"{{{NS['wp']}}}"
 # ==========================================
+
+
+def safe_int(val, default=0):
+    """安全轉換 XML 數值字串為整數（支援 '192' 與 '192.0000000000003' 等浮點字串）"""
+    if val is None:
+        return default
+    try:
+        return int(round(float(val)))
+    except (ValueError, TypeError):
+        return default
 
 
 def contains_cjk(text):
@@ -99,7 +112,7 @@ def extract_style_name_map(z_file):
             style_name_map[st_id] = name_el.attrib[f"{W_NS}val"].strip().lower()
         out_el = st.find(".//w:pPr/w:outlineLvl", NS)
         if out_el is not None and f"{W_NS}val" in out_el.attrib:
-            val = int(out_el.attrib[f"{W_NS}val"])
+            val = safe_int(out_el.attrib[f"{W_NS}val"], -1)
             if 0 <= val <= 8:
                 style_outline_map[st_id] = val + 1
     return style_name_map, style_outline_map
@@ -125,7 +138,7 @@ def parse_heading_level_from_p_elem(p_elem, style_name_map=None, style_outline_m
     if ppr is not None:
         out_el = ppr.find("w:outlineLvl", NS)
         if out_el is not None and f"{W_NS}val" in out_el.attrib:
-            val = int(out_el.attrib[f"{W_NS}val"])
+            val = safe_int(out_el.attrib[f"{W_NS}val"], -1)
             if 0 <= val <= 8:
                 return val + 1
         pstyle = ppr.find("w:pStyle", NS)
@@ -197,13 +210,13 @@ def extract_styles_font_size_map(z_file):
     styles_root = ET.fromstring(z_file.read("word/styles.xml"))
     def_sz = styles_root.find(".//w:docDefaults/w:rPrDefault/w:rPr/w:sz", NS)
     if def_sz is not None and f"{W_NS}val" in def_sz.attrib:
-        default_sz_pt = int(def_sz.attrib[f"{W_NS}val"]) / 2.0
+        default_sz_pt = safe_int(def_sz.attrib[f"{W_NS}val"], 24) / 2.0
 
     for st in styles_root.findall(".//w:style", NS):
         st_id = st.attrib.get(f"{W_NS}styleId", "")
         sz = st.find(".//w:rPr/w:sz", NS)
         if st_id and sz is not None and f"{W_NS}val" in sz.attrib:
-            style_sz_map[st_id] = int(sz.attrib[f"{W_NS}val"]) / 2.0
+            style_sz_map[st_id] = safe_int(sz.attrib[f"{W_NS}val"], 24) / 2.0
 
     return style_sz_map, default_sz_pt
 
@@ -219,13 +232,13 @@ def extract_styles_spacing_map(z_file):
     def_sp = styles_root.find(".//w:docDefaults/w:pPrDefault/w:pPr/w:spacing", NS)
     if def_sp is not None:
         if f"{W_NS}beforeLines" in def_sp.attrib:
-            default_sp["before_lines"] = int(def_sp.attrib[f"{W_NS}beforeLines"])
+            default_sp["before_lines"] = safe_int(def_sp.attrib[f"{W_NS}beforeLines"])
         if f"{W_NS}before" in def_sp.attrib:
-            default_sp["before_pt"] = round(int(def_sp.attrib[f"{W_NS}before"]) / 20.0, 1)
+            default_sp["before_pt"] = round(safe_int(def_sp.attrib[f"{W_NS}before"]) / 20.0, 1)
         if f"{W_NS}lineRule" in def_sp.attrib:
             default_sp["line_rule"] = def_sp.attrib[f"{W_NS}lineRule"]
         if f"{W_NS}line" in def_sp.attrib:
-            default_sp["line_pt"] = round(int(def_sp.attrib[f"{W_NS}line"]) / 20.0, 1)
+            default_sp["line_pt"] = round(safe_int(def_sp.attrib[f"{W_NS}line"]) / 20.0, 1)
 
     for st in styles_root.findall(".//w:style", NS):
         st_id = st.attrib.get(f"{W_NS}styleId", "")
@@ -233,15 +246,15 @@ def extract_styles_spacing_map(z_file):
         if st_id and sp is not None:
             st_dict = {}
             if f"{W_NS}beforeLines" in sp.attrib:
-                st_dict["before_lines"] = int(sp.attrib[f"{W_NS}beforeLines"])
+                st_dict["before_lines"] = safe_int(sp.attrib[f"{W_NS}beforeLines"])
                 st_dict["before_pt"] = 0.0
             elif f"{W_NS}before" in sp.attrib:
-                st_dict["before_pt"] = round(int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
+                st_dict["before_pt"] = round(safe_int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
                 st_dict["before_lines"] = 0
             if f"{W_NS}lineRule" in sp.attrib:
                 st_dict["line_rule"] = sp.attrib[f"{W_NS}lineRule"]
             if f"{W_NS}line" in sp.attrib:
-                st_dict["line_pt"] = round(int(sp.attrib[f"{W_NS}line"]) / 20.0, 1)
+                st_dict["line_pt"] = round(safe_int(sp.attrib[f"{W_NS}line"]) / 20.0, 1)
             if st_dict:
                 style_sp_map[st_id] = st_dict
 
@@ -265,15 +278,15 @@ def parse_xml_spacing(p_elem, style_sp_map, default_sp):
         sp = ppr.find("w:spacing", NS)
         if sp is not None:
             if f"{W_NS}beforeLines" in sp.attrib:
-                sp_state["before_lines"] = int(sp.attrib[f"{W_NS}beforeLines"])
+                sp_state["before_lines"] = safe_int(sp.attrib[f"{W_NS}beforeLines"])
                 sp_state["before_pt"] = 0.0
             elif f"{W_NS}before" in sp.attrib:
-                sp_state["before_pt"] = round(int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
+                sp_state["before_pt"] = round(safe_int(sp.attrib[f"{W_NS}before"]) / 20.0, 1)
                 sp_state["before_lines"] = 0
             if f"{W_NS}lineRule" in sp.attrib:
                 sp_state["line_rule"] = sp.attrib[f"{W_NS}lineRule"]
             if f"{W_NS}line" in sp.attrib:
-                sp_state["line_pt"] = round(int(sp.attrib[f"{W_NS}line"]) / 20.0, 1)
+                sp_state["line_pt"] = round(safe_int(sp.attrib[f"{W_NS}line"]) / 20.0, 1)
 
     return sp_state
 
@@ -284,6 +297,9 @@ def check_tables_paragraph_fixed_height(body_elem, style_sp_map, default_sp, req
     1. 若偵測到「個人基本資料」使用表格製作，直接扣 5 分。
     2. 針對「比賽經歷」表格，檢查儲存格內每個段落的「段落 → 行距」是否設定為「固定行高 22pt」(w:lineRule='exact' 且 line=22pt)。
     """
+    if body_elem is None:
+        return []
+
     errors = []
     tables = body_elem.findall(".//w:tbl", NS)
 
@@ -336,7 +352,7 @@ def check_tables_paragraph_fixed_height(body_elem, style_sp_map, default_sp, req
 
 def check_space_before_two_lines(sp_state):
     """
-    檢查「與前段距離」是否為 2 行（beforeLines == 200，容許 ±2；或以 pt 設定約 24pt~38pt 之間）。
+    檢查階層二標題「與前段距離」是否為 2 行（beforeLines == 200，容許 ±2；或以 pt 設定約 24pt~38pt 之間）。
     回傳 (是否合格, 人類可讀描述字串)
     """
     bl = sp_state.get("before_lines", 0)
@@ -355,6 +371,27 @@ def check_space_before_two_lines(sp_state):
         return False, "0行"
 
 
+def check_space_before_body_line(sp_state):
+    """
+    檢查字體大小 14pt 的本文段落「與前段距離」是否為 0.8 行（beforeLines == 80，容許 ±2；或以 pt 設定約 10.5pt~15pt 之間）。
+    回傳 (是否合格, 人類可讀描述字串)
+    """
+    bl = sp_state.get("before_lines", 0)
+    bp = sp_state.get("before_pt", 0.0)
+
+    if bl > 0:
+        lines_val = bl / 100.0
+        desc = f"{lines_val:g}行"
+        is_ok = abs(bl - 80) <= 2
+        return is_ok, desc
+    elif bp > 0.5:
+        desc = f"{bp:g}pt"
+        is_ok = (10.5 <= bp <= 15.0)
+        return is_ok, desc
+    else:
+        return False, "0行"
+
+
 def get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt):
     """取得段落中每個非空白字元組 (text, font_size_pt)"""
     ppr = p_elem.find("w:pPr", NS)
@@ -368,7 +405,7 @@ def get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt):
                 p_style_sz = style_sz_map[style_id]
         p_rpr_sz = ppr.find("w:rPr/w:sz", NS)
         if p_rpr_sz is not None and f"{W_NS}val" in p_rpr_sz.attrib:
-            p_style_sz = int(p_rpr_sz.attrib[f"{W_NS}val"]) / 2.0
+            p_style_sz = safe_int(p_rpr_sz.attrib[f"{W_NS}val"], 24) / 2.0
 
     result = []
     for run in p_elem.findall(".//w:r", NS):
@@ -385,9 +422,9 @@ def get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt):
             r_sz = rpr.find("w:sz", NS)
             r_sz_cs = rpr.find("w:szCs", NS)
             if r_sz is not None and f"{W_NS}val" in r_sz.attrib:
-                run_sz = int(r_sz.attrib[f"{W_NS}val"]) / 2.0
+                run_sz = safe_int(r_sz.attrib[f"{W_NS}val"], 24) / 2.0
             elif r_sz_cs is not None and f"{W_NS}val" in r_sz_cs.attrib:
-                run_sz = int(r_sz_cs.attrib[f"{W_NS}val"]) / 2.0
+                run_sz = safe_int(r_sz_cs.attrib[f"{W_NS}val"], 24) / 2.0
         result.append((run_str, run_sz))
     return result
 
@@ -470,8 +507,8 @@ def count_docx_outside_anchors(z_file, margins):
             extent = anc.find("wp:extent", NS)
             if extent is None:
                 continue
-            w_pt = int(extent.attrib.get("cx", "0")) / emu_per_pt
-            h_pt = int(extent.attrib.get("cy", "0")) / emu_per_pt
+            w_pt = safe_int(extent.attrib.get("cx", "0")) / emu_per_pt
+            h_pt = safe_int(extent.attrib.get("cy", "0")) / emu_per_pt
             if max(w_pt, h_pt) < 10:
                 continue
             if w_pt > content_w * 0.80 and h_pt > content_h * 0.65:
@@ -483,7 +520,7 @@ def count_docx_outside_anchors(z_file, margins):
                 rel_h = pos_h.attrib.get("relativeFrom", "")
                 off_h = pos_h.find("wp:posOffset", NS)
                 if off_h is not None and off_h.text:
-                    val = int(off_h.text) / emu_per_pt
+                    val = safe_int(off_h.text) / emu_per_pt
                     if rel_h == "page":
                         x_pt = val
                     elif rel_h in ("margin", "column"):
@@ -492,7 +529,7 @@ def count_docx_outside_anchors(z_file, margins):
                 rel_v = pos_v.attrib.get("relativeFrom", "")
                 off_v = pos_v.find("wp:posOffset", NS)
                 if off_v is not None and off_v.text:
-                    val = int(off_v.text) / emu_per_pt
+                    val = safe_int(off_v.text) / emu_per_pt
                     if rel_v == "page":
                         y_pt = val
                     elif rel_v in ("margin", "paragraph", "line"):
@@ -547,30 +584,30 @@ def parse_xml_indent(p_elem, style_ind_map, default_ind):
         ind = ppr.find("w:ind", NS)
         if ind is not None:
             if f"{W_NS}firstLineChars" in ind.attrib:
-                ind_state["first_chars"] = int(ind.attrib[f"{W_NS}firstLineChars"])
+                ind_state["first_chars"] = safe_int(ind.attrib[f"{W_NS}firstLineChars"])
                 ind_state["first_pt"] = 0.0
             elif f"{W_NS}hangingChars" in ind.attrib:
-                ind_state["first_chars"] = -int(ind.attrib[f"{W_NS}hangingChars"])
+                ind_state["first_chars"] = -safe_int(ind.attrib[f"{W_NS}hangingChars"])
                 ind_state["first_pt"] = 0.0
             elif f"{W_NS}firstLine" in ind.attrib:
-                ind_state["first_pt"] = round(int(ind.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
+                ind_state["first_pt"] = round(safe_int(ind.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
                 ind_state["first_chars"] = 0
             elif f"{W_NS}hanging" in ind.attrib:
-                ind_state["first_pt"] = -round(int(ind.attrib[f"{W_NS}hanging"]) / 20.0, 1)
+                ind_state["first_pt"] = -round(safe_int(ind.attrib[f"{W_NS}hanging"]) / 20.0, 1)
                 ind_state["first_chars"] = 0
 
             if f"{W_NS}leftChars" in ind.attrib:
-                ind_state["left_chars"] = int(ind.attrib[f"{W_NS}leftChars"])
+                ind_state["left_chars"] = safe_int(ind.attrib[f"{W_NS}leftChars"])
                 ind_state["left_pt"] = 0.0
             elif f"{W_NS}left" in ind.attrib:
-                ind_state["left_pt"] = round(int(ind.attrib[f"{W_NS}left"]) / 20.0, 1)
+                ind_state["left_pt"] = round(safe_int(ind.attrib[f"{W_NS}left"]) / 20.0, 1)
                 ind_state["left_chars"] = 0
 
             if f"{W_NS}rightChars" in ind.attrib:
-                ind_state["right_chars"] = int(ind.attrib[f"{W_NS}rightChars"])
+                ind_state["right_chars"] = safe_int(ind.attrib[f"{W_NS}rightChars"])
                 ind_state["right_pt"] = 0.0
             elif f"{W_NS}right" in ind.attrib:
-                ind_state["right_pt"] = round(int(ind.attrib[f"{W_NS}right"]) / 20.0, 1)
+                ind_state["right_pt"] = round(safe_int(ind.attrib[f"{W_NS}right"]) / 20.0, 1)
                 ind_state["right_chars"] = 0
 
     return ind_state
@@ -590,9 +627,9 @@ def extract_styles_indent_map(z_file):
     doc_defaults = styles_root.find(".//w:docDefaults/w:pPrDefault/w:pPr/w:ind", NS)
     if doc_defaults is not None:
         if f"{W_NS}firstLineChars" in doc_defaults.attrib:
-            default_ind["first_chars"] = int(doc_defaults.attrib[f"{W_NS}firstLineChars"])
+            default_ind["first_chars"] = safe_int(doc_defaults.attrib[f"{W_NS}firstLineChars"])
         if f"{W_NS}firstLine" in doc_defaults.attrib:
-            default_ind["first_pt"] = round(int(doc_defaults.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
+            default_ind["first_pt"] = round(safe_int(doc_defaults.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
 
     for st in styles_root.findall(".//w:style", NS):
         st_id = st.attrib.get(f"{W_NS}styleId", "")
@@ -600,21 +637,21 @@ def extract_styles_indent_map(z_file):
         if st_id and ind is not None:
             st_dict = {}
             if f"{W_NS}firstLineChars" in ind.attrib:
-                st_dict["first_chars"] = int(ind.attrib[f"{W_NS}firstLineChars"])
+                st_dict["first_chars"] = safe_int(ind.attrib[f"{W_NS}firstLineChars"])
             elif f"{W_NS}hangingChars" in ind.attrib:
-                st_dict["first_chars"] = -int(ind.attrib[f"{W_NS}hangingChars"])
+                st_dict["first_chars"] = -safe_int(ind.attrib[f"{W_NS}hangingChars"])
             if f"{W_NS}firstLine" in ind.attrib:
-                st_dict["first_pt"] = round(int(ind.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
+                st_dict["first_pt"] = round(safe_int(ind.attrib[f"{W_NS}firstLine"]) / 20.0, 1)
             elif f"{W_NS}hanging" in ind.attrib:
-                st_dict["first_pt"] = -round(int(ind.attrib[f"{W_NS}hanging"]) / 20.0, 1)
+                st_dict["first_pt"] = -round(safe_int(ind.attrib[f"{W_NS}hanging"]) / 20.0, 1)
             if f"{W_NS}leftChars" in ind.attrib:
-                st_dict["left_chars"] = int(ind.attrib[f"{W_NS}leftChars"])
+                st_dict["left_chars"] = safe_int(ind.attrib[f"{W_NS}leftChars"])
             if f"{W_NS}left" in ind.attrib:
-                st_dict["left_pt"] = round(int(ind.attrib[f"{W_NS}left"]) / 20.0, 1)
+                st_dict["left_pt"] = round(safe_int(ind.attrib[f"{W_NS}left"]) / 20.0, 1)
             if f"{W_NS}rightChars" in ind.attrib:
-                st_dict["right_chars"] = int(ind.attrib[f"{W_NS}rightChars"])
+                st_dict["right_chars"] = safe_int(ind.attrib[f"{W_NS}rightChars"])
             if f"{W_NS}right" in ind.attrib:
-                st_dict["right_pt"] = round(int(ind.attrib[f"{W_NS}right"]) / 20.0, 1)
+                st_dict["right_pt"] = round(safe_int(ind.attrib[f"{W_NS}right"]) / 20.0, 1)
             style_ind_map[st_id] = st_dict
 
     return style_ind_map, default_ind
@@ -684,6 +721,8 @@ def extract_fixed_body_paragraphs(body_elem, heading_titles, style_name_map=None
     萃取 Word 第 3～7 頁（從「個人自傳」標題之後、直到「課程地圖」標題之前）的所有內文段落，
     回傳 [(原始段落文字, 標準化後文字), ...]
     """
+    if body_elem is None:
+        return []
     fixed_paras = []
     in_fixed_zone = False
     for p_elem in body_elem.findall(".//w:p", NS):
@@ -751,6 +790,8 @@ def get_template_margins_and_rules(template_docx):
         template_toc_items = extract_toc_items_from_xml(doc_xml, style_name_map)
 
         body_elem = doc_xml.find("w:body", NS)
+        if body_elem is None:
+            body_elem = doc_xml
         template_fixed_paras = extract_fixed_body_paragraphs(body_elem, heading_titles, style_name_map)
 
         for p_elem in body_elem.findall(".//w:p", NS):
@@ -769,7 +810,11 @@ def check_docx_structure(
     docx_path, template_headings, template_toc_items, margins,
     template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
 ):
-    """檢查 .docx 結構、目錄（含階層1/2/3順序）、字型、縮排、階層二標題與前段距離2行、「比賽經歷」表格段落固定行高22pt、第3-7頁內文文字以及課程地圖18pt與14pt字級"""
+    """
+    檢查 .docx 結構、目錄（含階層1/2/3順序）、字型、縮排、階層二標題(5個)與前段距離2行、
+    14pt本文段落與前段距離0.8行、「比賽經歷」表格段落固定行高22pt、第3-7頁內文文字以及課程地圖18pt與14pt字級。
+    若階層二標題位於每頁第一行且未設 2 行，會在最終成績表列出但不扣分。
+    """
     errors = []
     has_toc_field = False
     docx_has_pmingliu = False
@@ -777,7 +822,17 @@ def check_docx_structure(
 
     heading_titles = {h["text"] for h in template_headings if not h["text"].startswith(FLEXIBLE_HEADING_PREFIX)}
 
-    with zipfile.ZipFile(docx_path, "r") as z:
+    try:
+        z_ctx = zipfile.ZipFile(docx_path, "r")
+    except Exception:
+        errors.append(("無法開啟 .docx 檔案(檔案損毀或非標準Word檔)", DEDUCT_MISSING_FILE))
+        return errors, False, 0, False
+
+    with z_ctx as z:
+        if "word/document.xml" not in z.namelist():
+            errors.append((".docx 內部結構損毀(缺少 document.xml)", DEDUCT_MISSING_FILE))
+            return errors, False, 0, False
+
         style_name_map, style_outline_map = extract_style_name_map(z)
         style_ind_map, default_ind = extract_styles_indent_map(z)
         style_sz_map, default_sz_pt = extract_styles_font_size_map(z)
@@ -859,13 +914,18 @@ def check_docx_structure(
                 h_lvl = parse_heading_level_from_p_elem(p_elem, style_name_map, style_outline_map)
                 body_heading_levels.append((full_p_text, h_lvl))
 
-            # 檢查三個階層二標題（家庭背景、求學歷程、未來展望）是否設定「與前段距離 2 行」
-            if (not is_toc_line) and (full_p_text in H2_SPACE_BEFORE_2LINES_TITLES) and (full_p_text not in checked_h2_spacing_titles):
-                checked_h2_spacing_titles.add(full_p_text)
+            # 檢查全部 5 個階層二標題（家庭背景、求學歷程、比賽經歷、未來展望、課程地圖(...)）是否設定「與前段距離 2 行」
+            is_h2_target = (
+                (full_p_text in H2_SPACE_BEFORE_2LINES_TITLES)
+                or (full_p_text.startswith(FLEXIBLE_HEADING_PREFIX) and len(full_p_text) > len(FLEXIBLE_HEADING_PREFIX))
+            )
+            h2_key = FLEXIBLE_HEADING_PREFIX if full_p_text.startswith(FLEXIBLE_HEADING_PREFIX) else full_p_text
+            if (not is_toc_line) and is_h2_target and (h2_key not in checked_h2_spacing_titles):
+                checked_h2_spacing_titles.add(h2_key)
                 sp_state = parse_xml_spacing(p_elem, style_sp_map, default_sp)
                 sp_ok, sp_desc = check_space_before_two_lines(sp_state)
                 if not sp_ok:
-                    errors.append((f"階層二標題「{full_p_text}」需設定與前段距離2行(目前為{sp_desc})", DEDUCT_PER_ERROR))
+                    errors.append((f"__H2_SPACING__|{full_p_text}|{sp_desc}", DEDUCT_PER_ERROR))
 
             if full_p_text.startswith(FLEXIBLE_HEADING_PREFIX) and len(full_p_text) > len(FLEXIBLE_HEADING_PREFIX):
                 runs_sz = get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt)
@@ -884,6 +944,8 @@ def check_docx_structure(
                         errors.append((f"標題「課程地圖」括號及科系字體大小應為14pt(目前為{','.join(wrong_suf)})", DEDUCT_PER_ERROR))
 
         body_elem = doc_xml.find("w:body", NS)
+        if body_elem is None:
+            body_elem = doc_xml
 
         # --- 檢查「比賽經歷」表格段落是否設定「固定行高 22pt」，並檢查「個人基本資料」是否誤用表格 ---
         table_errs = check_tables_paragraph_fixed_height(
@@ -891,7 +953,14 @@ def check_docx_structure(
         )
         errors.extend(table_errs)
 
+        # 收集表格內的段落元素（避免重複當作本文檢查 0.8 行）
+        table_para_elems = set()
+        for tbl in body_elem.findall(".//w:tbl", NS):
+            for tp in tbl.findall(".//w:p", NS):
+                table_para_elems.add(tp)
+
         in_profile_section = False
+        in_body_14pt_zone = False
 
         for p_elem in body_elem.findall(".//w:p", NS):
             p_text = "".join(t.text for t in p_elem.findall(".//w:t", NS) if t.text).strip()
@@ -902,9 +971,27 @@ def check_docx_structure(
                 in_profile_section = True
             elif p_text == "個人自傳":
                 in_profile_section = False
+                in_body_14pt_zone = True
+                continue
+            elif p_text.startswith(FLEXIBLE_HEADING_PREFIX):
+                in_body_14pt_zone = False
+                continue
 
             if is_toc_or_heading_xml(p_elem, p_text, heading_titles, style_name_map):
                 continue
+
+            # 檢查字體大小 14pt 的本文段落（排除所有階層標題與表格段落）是否設定「與前段距離 0.8 行」
+            if in_body_14pt_zone and (p_elem not in table_para_elems):
+                runs_sz = get_paragraph_runs_font_sizes(p_elem, style_sz_map, default_sz_pt)
+                is_14pt_body = any(abs(sz - 14.0) <= 0.4 for _, sz in runs_sz) if runs_sz else True
+                if is_14pt_body:
+                    sp_state = parse_xml_spacing(p_elem, style_sp_map, default_sp)
+                    sp_ok, sp_desc = check_space_before_body_line(sp_state)
+                    if not sp_ok:
+                        errors.append((
+                            f"本文14pt段落「{p_text[:10]}...」需設定與前段距離0.8行(目前為{sp_desc})",
+                            DEDUCT_PER_ERROR
+                        ))
 
             student_ind = parse_xml_indent(p_elem, style_ind_map, default_ind)
             key = p_text[:8]
@@ -934,7 +1021,11 @@ def check_docx_structure(
     if not has_toc_field:
         errors.append(("未使用Word自動目錄功能(疑似手動輸入目錄)", DEDUCT_PER_ERROR))
 
-    doc = docx.Document(docx_path)
+    try:
+        doc = docx.Document(docx_path)
+    except Exception:
+        errors.append(("無法解析 .docx 檔案(疑似非標準Word檔或改副檔名偽裝)", DEDUCT_MISSING_FILE))
+        return errors, docx_has_pmingliu, docx_outside_objects, has_footer_page_field
 
     for s_idx, sec in enumerate(doc.sections, start=1):
         s_top = round(sec.top_margin.pt, 1)
@@ -1010,7 +1101,6 @@ def check_docx_structure(
                 errors.append((f"目錄缺少「{display_toc_name}」(第{exp_page}頁)項目(-{DEDUCT_MISSING_TOC_ITEM}分)", DEDUCT_MISSING_TOC_ITEM))
             else:
                 used_toc_idx.add(found_idx)
-                # 若 TOC 樣式未帶出階層編號，則以對應內文標題的大綱階層作為該目錄項目的實際階層
                 actual_level = matched_st_level if matched_st_level is not None else matched_heading_levels.get(item_order - 1)
                 if exp_toc_level is not None and actual_level is not None and actual_level != exp_toc_level:
                     errors.append((
@@ -1029,20 +1119,64 @@ def check_docx_structure(
     return errors, docx_has_pmingliu, docx_outside_objects, has_footer_page_field
 
 
+def resolve_h2_first_line_exemptions(error_items, page_first_line_texts=None):
+    """
+    將暫存的 __H2_SPACING__|標題|目前描述 轉為最終扣分明細：
+    - 「課程地圖(...)」與「比賽經歷」固定位於每頁首行，一律列出提示但不扣分（0 分）。
+    - 其餘階層二標題若在 PDF 中也偵測到位於該頁第一行，同樣列出提示但不扣分（0 分）；否則扣 5 分。
+    """
+    resolved = []
+    for msg, pts in error_items:
+        if msg.startswith("__H2_SPACING__|"):
+            parts = msg.split("|", 2)
+            title_txt = parts[1]
+            cur_desc = parts[2]
+
+            is_first_line = (
+                title_txt.startswith(FLEXIBLE_HEADING_PREFIX)
+                or (title_txt in DEFAULT_FIRST_LINE_H2_TITLES)
+            )
+
+            if not is_first_line and page_first_line_texts is not None:
+                for fl_txt in page_first_line_texts:
+                    if title_txt in fl_txt:
+                        is_first_line = True
+                        break
+
+            if is_first_line:
+                resolved.append((
+                    f"階層二標題「{title_txt}」需設定與前段距離2行(目前為{cur_desc}，位於每頁首行不扣分)",
+                    0
+                ))
+            else:
+                resolved.append((
+                    f"階層二標題「{title_txt}」需設定與前段距離2行(目前為{cur_desc})",
+                    pts
+                ))
+        else:
+            resolved.append((msg, pts))
+    return resolved
+
+
 def check_pdf_typography_and_layout(
     pdf_path, margins, docx_has_pmingliu, template_headings,
     docx_outside_objects=0, has_footer_page_field=False
 ):
     """
-    透過實際輸出的 PDF 驗證，回傳 ([(錯誤說明, 扣分), ...], 邊界外物件數量)
+    透過實際輸出的 PDF 驗證，回傳 ([(錯誤說明, 扣分), ...], 邊界外物件數量, 各內文頁第一行文字列表)
     """
     errors = []
-    doc = pymupdf.open(pdf_path)
+    page_first_line_texts = []
+    try:
+        doc = pymupdf.open(pdf_path)
+    except Exception:
+        errors.append(("無法開啟 .pdf 檔案(疑似非標準PDF檔或改副檔名偽裝)", DEDUCT_MISSING_FILE))
+        return errors, docx_outside_objects, page_first_line_texts
 
     if len(doc) < 2:
         errors.append(("PDF總頁數不足2頁，目錄無法從第2頁開始", DEDUCT_PER_ERROR))
         doc.close()
-        return errors, docx_outside_objects
+        return errors, docx_outside_objects, page_first_line_texts
 
     heading_titles = {h["text"] for h in template_headings if not h["text"].startswith(FLEXIBLE_HEADING_PREFIX)}
 
@@ -1074,10 +1208,12 @@ def check_pdf_typography_and_layout(
             errors.append(("PDF第1頁未保持空白(含文字或邊界外物件)", DEDUCT_PER_ERROR))
 
     page2_links = doc[1].get_links()
+    clean_p2_text = re.sub(r"\s+", "", page2_text)
     has_page2_toc_title = (
-        ("目錄" in page2_text)
-        or ("錄" in page2_text and (len(page2_links) > 0 or "個人基本資料" in page2_text))
-        or (len(page2_links) > 0 and ("個人基本資料" in page2_text or "個人自傳" in page2_text))
+        ("目錄" in clean_p2_text)
+        or ("錄" in clean_p2_text and (len(page2_links) > 0 or "個人基本資料" in clean_p2_text))
+        or (len(page2_links) > 0 and ("個人基本資料" in clean_p2_text or "個人自傳" in clean_p2_text))
+        or (len(page2_links) >= 5)
     )
     if not has_page2_toc_title:
         errors.append(("第2頁未偵測到「目錄」標題(目錄未從第2頁開始)", DEDUCT_PER_ERROR))
@@ -1129,6 +1265,16 @@ def check_pdf_typography_and_layout(
                         s_txt = s.get("text", "").strip()
                         if s_txt:
                             span_items.append((pymupdf.Rect(s["bbox"]), s_txt))
+
+        # 記錄內文頁（第 3 頁起）最上方第一行非頁碼文字，供判定階層二標題是否位於每頁首行
+        if page_idx >= 2 and line_items:
+            non_page_lines = [
+                (r, txt) for r, txt in line_items
+                if not is_page_number_token(txt) and r.y0 < margins["page_h"] * 0.85
+            ]
+            if non_page_lines:
+                top_line = min(non_page_lines, key=lambda x: x[0].y0)
+                page_first_line_texts.append(top_line[1])
 
         for d in page.get_drawings():
             r = d["rect"]
@@ -1377,7 +1523,7 @@ def check_pdf_typography_and_layout(
                 errors.append((f"PDF第{page_idx+1}頁標點未與文字佔相同寬度(「{line_text[:10]}...」)", DEDUCT_PER_ERROR))
 
     doc.close()
-    return errors, outside_objects_count
+    return errors, outside_objects_count, page_first_line_texts
 
 
 def grade_all():
@@ -1391,37 +1537,52 @@ def grade_all():
     os.makedirs(SUBMISSIONS_DIR, exist_ok=True)
     margins, template_headings, template_toc_items, template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras = get_template_margins_and_rules(TEMPLATE_DOCX)
 
-    files = os.listdir(SUBMISSIONS_DIR)
-    student_ids = sorted(set(Path(f).stem for f in files if f.endswith((".docx", ".pdf")) and not f.startswith("~$")))
+    # 依「檔名前六個字元（不分大小寫）」將 .docx 與 .pdf 檔案歸戶配對
+    submission_groups = {}
+    for f in sorted(os.listdir(SUBMISSIONS_DIR)):
+        if f.startswith("~$"):
+            continue
+        ext = Path(f).suffix.lower()
+        if ext not in (".docx", ".pdf"):
+            continue
+        stem = Path(f).stem
+        prefix_key = stem[:6].upper()
+        if prefix_key not in submission_groups:
+            submission_groups[prefix_key] = {"docx": None, "pdf": None}
+        if ext == ".docx" and submission_groups[prefix_key]["docx"] is None:
+            submission_groups[prefix_key]["docx"] = os.path.join(SUBMISSIONS_DIR, f)
+        elif ext == ".pdf" and submission_groups[prefix_key]["pdf"] is None:
+            submission_groups[prefix_key]["pdf"] = os.path.join(SUBMISSIONS_DIR, f)
 
-    if not student_ids:
+    if not submission_groups:
         print(f"請將學生的 .docx 與 .pdf 檔案放入「{SUBMISSIONS_DIR}」資料夾後再執行！")
         return
 
     results = []
-    for sid in student_ids:
-        docx_path = os.path.join(SUBMISSIONS_DIR, f"{sid}.docx")
-        pdf_path = os.path.join(SUBMISSIONS_DIR, f"{sid}.pdf")
+    for sid in sorted(submission_groups.keys()):
+        docx_path = submission_groups[sid]["docx"]
+        pdf_path = submission_groups[sid]["pdf"]
         all_error_items = []
         outside_cnt = 0
         docx_has_pmingliu = False
         docx_outside_objects = 0
         has_footer_page_field = False
+        page_first_line_texts = None
 
-        if not os.path.exists(docx_path):
+        if docx_path is None:
             all_error_items.append((f"缺交 .docx 原始檔(-{DEDUCT_MISSING_FILE}分)", DEDUCT_MISSING_FILE))
-        if not os.path.exists(pdf_path):
+        if pdf_path is None:
             all_error_items.append((f"缺交 .pdf 檔案(-{DEDUCT_MISSING_FILE}分)", DEDUCT_MISSING_FILE))
 
-        if os.path.exists(docx_path):
+        if docx_path is not None:
             docx_errs, docx_has_pmingliu, docx_outside_objects, has_footer_page_field = check_docx_structure(
                 docx_path, template_headings, template_toc_items, margins,
                 template_para_indents, long_para_default_ind, short_para_default_ind, template_fixed_paras
             )
             all_error_items.extend(docx_errs)
 
-        if os.path.exists(pdf_path):
-            pdf_errs, outside_cnt = check_pdf_typography_and_layout(
+        if pdf_path is not None:
+            pdf_errs, outside_cnt, page_first_line_texts = check_pdf_typography_and_layout(
                 pdf_path, margins, docx_has_pmingliu, template_headings,
                 docx_outside_objects, has_footer_page_field
             )
@@ -1429,15 +1590,19 @@ def grade_all():
         else:
             outside_cnt = docx_outside_objects
 
+        # 結算位於每頁首行的階層二標題（列出提示但設為 0 分不扣分）
+        all_error_items = resolve_h2_first_line_exemptions(all_error_items, page_first_line_texts)
+
         total_deduction = sum(pts for _, pts in all_error_items)
         error_msgs = [msg for msg, _ in all_error_items]
-        error_count = len(all_error_items)
+        error_count = sum(1 for _, pts in all_error_items if pts > 0)
         final_score = max(0, MAX_SCORE - total_deduction)
 
         results.append({
-            "學號/檔名": sid,
+            "學號/檔名(前六碼)": sid,
+            "比對檔案": f"{os.path.basename(docx_path) if docx_path else '無'} / {os.path.basename(pdf_path) if pdf_path else '無'}",
             "最終成績": final_score,
-            "錯誤項目數": error_count,
+            "扣分項目數": error_count,
             "邊界外物件組數": outside_cnt,
             "扣分明細(無超連結-40/缺檔-10/缺目錄項-10/其餘-5)": "；".join(error_msgs) if error_msgs else "全對（無扣分）"
         })

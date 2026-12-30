@@ -11,7 +11,7 @@ st.markdown("請同時上傳你的 **`.docx` Word 原始檔** 與 **`.pdf` 轉�
 st.error("⚠️ **重要繳交規定：預檢成績未滿 60 分者一律不收件！若未修正達標，期末成績將以 39 分以下計算。**")
 
 @st.cache_resource
-def load_template_rules(cache_version="v2_toc_level"):
+def load_template_rules(cache_version="v4_clean_p2_h2_firstline"):
     return PG.get_template_margins_and_rules(PG.TEMPLATE_DOCX)
 
 if not os.path.exists(PG.TEMPLATE_DOCX) or not os.path.exists(PG.TEMPLATE_PDF):
@@ -39,6 +39,7 @@ if uploaded_files:
             docx_has_pmingliu = False
             docx_outside_objects = 0
             has_footer_page_field = False
+            page_first_line_texts = None
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 if docx_file is None:
@@ -59,30 +60,34 @@ if uploaded_files:
                     pdf_path = os.path.join(tmpdir, pdf_file.name)
                     with open(pdf_path, "wb") as f:
                         f.write(pdf_file.getbuffer())
-                    pdf_errs, _ = PG.check_pdf_typography_and_layout(
+                    pdf_errs, _, page_first_line_texts = PG.check_pdf_typography_and_layout(
                         pdf_path, margins, docx_has_pmingliu, template_headings,
                         docx_outside_objects, has_footer_page_field
                     )
                     all_error_items.extend(pdf_errs)
 
+            all_error_items = PG.resolve_h2_first_line_exemptions(all_error_items, page_first_line_texts)
             total_deduction = sum(pts for _, pts in all_error_items)
+            deduct_count = sum(1 for _, pts in all_error_items if pts > 0)
             final_score = max(0, PG.MAX_SCORE - total_deduction)
 
             st.divider()
             col1, col2 = st.columns(2)
             col1.metric("預估總分", f"{final_score} 分")
-            col2.metric("扣分項目數", f"{len(all_error_items)} 項")
+            col2.metric("扣分項目數", f"{deduct_count} 項")
 
             if not all_error_items:
                 st.success("🎉 恭喜！完全符合所有排版與格式規範，預估滿分 100 分！")
             else:
                 if final_score < 60:
                     st.error(f"🚨 **未達繳交標準（未滿 60 分不收件）！** 目前預估僅 **{final_score} 分**，請務必依據下方明細修改至 **60 分以上**再繳交，否則期末成績將以 **39 分以下**計算！")
+                elif deduct_count == 0:
+                    st.success("🎉 恭喜！所有計分項目皆已符合規範，預估滿分 100 分！（以下為位於每頁首行的不扣分提醒）")
                 else:
                     st.warning("⚠️ 偵測到以下可改進項目（已達 60 分收件門檻，仍建議繼續修正爭取高分）：")
 
                 df_err = pd.DataFrame(
-                    [{"序號": i + 1, "扣分原因明細": msg, "扣分": f"-{pts} 分"} for i, (msg, pts) in enumerate(all_error_items)]
+                    [{"序號": i + 1, "扣分原因明細": msg, "扣分": ("不扣分" if pts == 0 else f"-{pts} 分")} for i, (msg, pts) in enumerate(all_error_items)]
                 )
                 st.dataframe(df_err, use_container_width=True, hide_index=True)
 
